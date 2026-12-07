@@ -694,7 +694,7 @@ pub fn run(
     // need every worker.
     let (canaries, (executed, coverage_warnings)) = match worktrees.split_last() {
         Some((spare, rest)) if !rest.is_empty() => std::thread::scope(|scope| {
-            let coverage = scope.spawn(|| coverage(ctx, spare, &plans, deadline));
+            let coverage = scope.spawn(|| coverage(ctx, spare, &plans, &pairs, deadline));
             let canaries = canaries(ctx, rest, &plans, &modules);
             let coverage = coverage
                 .join()
@@ -703,7 +703,8 @@ pub fn run(
         }),
         _ => {
             let canaries = canaries(ctx, &worktrees, &plans, &modules)?;
-            (Ok(canaries), coverage(ctx, &worktrees[0], &plans, deadline))
+            let coverage = coverage(ctx, &worktrees[0], &plans, &pairs, deadline);
+            (Ok(canaries), coverage)
         }
     };
     let canaries = canaries?;
@@ -776,6 +777,7 @@ fn coverage(
     ctx: &Context,
     worktree: &Worktree,
     plans: &BTreeMap<usize, RunnerPlan>,
+    pairs: &[(Mutant, Job)],
     deadline: Deadline,
 ) -> (BTreeMap<usize, Executed>, Vec<String>) {
     let mut executed = BTreeMap::new();
@@ -784,7 +786,12 @@ fn coverage(
         let Plan::Tests(cases) = &plan.plan else {
             continue;
         };
-        if !deadline.fits(plan.head_duration) {
+        // Skipping one mutant saves at most one run, which the coverage run itself costs.
+        let eligible = pairs
+            .iter()
+            .filter(|(m, j)| j.runner == *runner && eligible(m))
+            .count();
+        if eligible < 2 || !deadline.fits(plan.head_duration) {
             continue;
         }
         let r = &ctx.runners[*runner];
@@ -831,8 +838,7 @@ fn unreached(
         let Some(e) = executed.get(&job.runner) else {
             continue;
         };
-        // An agent edit can change code beyond its lines, and a sentinel probes one line.
-        if m.source != MutantSource::Generated || m.end_line != m.line {
+        if !eligible(m) {
             continue;
         }
         let offset = operators::edit(&job.original, &job.mutated).0.start;
@@ -873,6 +879,12 @@ fn unreached(
         }
     }
     unreached
+}
+
+/// Whether coverage can spare a mutant its run. An agent edit can change code beyond its
+/// lines, and a sentinel probes one line.
+fn eligible(m: &Mutant) -> bool {
+    m.source == MutantSource::Generated && m.end_line == m.line
 }
 
 /// Survivor follow-up. First the sentinel: a raise before the statement that encloses each

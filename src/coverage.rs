@@ -302,10 +302,12 @@ fn collect_python(
     let data = dir.join("data");
     // Parallel data files keep a subprocess from overwriting the test process's data, and
     // the patches save the data of subprocesses, forked children, and `os._exit`.
+    // sys.monitoring costs far less than a trace function; before Python 3.12 coverage.py
+    // warns and falls back to its default core.
     std::fs::write(
         &rc,
         format!(
-            "[run]\nparallel = true\npatch = fork, _exit, subprocess\ndata_file = {}\n",
+            "[run]\nparallel = true\npatch = fork, _exit, subprocess\ncore = sysmon\ndata_file = {}\n",
             data.display()
         ),
     )?;
@@ -336,33 +338,28 @@ fn collect_python(
         anyhow::bail!("coverage.py wrote no data");
     }
     let json = dir.join("coverage.json");
-    for args in [
-        vec!["combine", "-q"],
-        vec!["json", "-q", "-o", &json.to_string_lossy()],
-    ] {
-        let mut argv = python.clone();
-        argv.extend(
-            ["-m", "coverage"]
-                .iter()
-                .chain(&args)
-                .map(|a| a.to_string()),
+    // One process combines the data files and writes the JSON, which saves a Python start.
+    let mut argv = python.clone();
+    argv.extend([
+        "-c".to_string(),
+        "import coverage, sys; c = coverage.Coverage(config_file=sys.argv[1]); c.combine(); c.json_report(outfile=sys.argv[2])".to_string(),
+        rc.display().to_string(),
+        json.display().to_string(),
+    ]);
+    let mut cmd = runner.program(worktree, &argv);
+    // COVERAGE_FILE beats the config's data_file, so an inherited one would point
+    // coverage.py at data outside the run dir.
+    cmd.env_remove("COVERAGE_PROCESS_START")
+        .env("COVERAGE_FILE", &data);
+    let out = crate::runner::run_limited(cmd, deadline.limit(Some(timeout)), &logs)?;
+    if out.past_deadline {
+        return Ok(None);
+    }
+    if !out.success() {
+        anyhow::bail!(
+            "coverage.py could not read its data: {}",
+            crate::runner::output_tail(&out)
         );
-        argv.push(format!("--rcfile={}", rc.display()));
-        let mut cmd = runner.program(worktree, &argv);
-        // COVERAGE_FILE beats the config's data_file, so an inherited one would point
-        // coverage.py at data outside the run dir.
-        cmd.env_remove("COVERAGE_PROCESS_START")
-            .env("COVERAGE_FILE", &data);
-        let out = crate::runner::run_limited(cmd, deadline.limit(Some(timeout)), &logs)?;
-        if out.past_deadline {
-            return Ok(None);
-        }
-        if !out.success() {
-            anyhow::bail!(
-                "coverage.py could not read its data: {}",
-                crate::runner::output_tail(&out)
-            );
-        }
     }
     let text = std::fs::read_to_string(&json).context("coverage.py wrote no JSON")?;
     let roots = roots(worktree);
