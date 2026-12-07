@@ -35,6 +35,8 @@ enum Command {
     },
     /// Check whether the tests in the change against the base ref test the change.
     Check(CheckArgs),
+    /// Serve `check` as a tool to MCP clients over stdio.
+    Mcp,
     /// Print the report's JSON Schema.
     #[command(hide = true)]
     Schema,
@@ -100,6 +102,7 @@ pub fn main() -> ExitCode {
     let code = match cli.command {
         Command::Init { dry_run, update } => run_init(dry_run, update),
         Command::Check(args) => run_check(args),
+        Command::Mcp => run_mcp(),
         Command::Exec { base, argv } => run_exec(base.as_deref(), &argv),
         Command::Schema => {
             let schema = crate::report::schema();
@@ -140,6 +143,16 @@ fn run_init(dry_run: bool, update: bool) -> u8 {
     exit::PASS
 }
 
+fn run_mcp() -> u8 {
+    match crate::mcp::serve() {
+        Ok(()) => exit::PASS,
+        Err(e) => {
+            eprintln!("titer: {e:#}");
+            exit::ERROR
+        }
+    }
+}
+
 fn run_exec(base: Option<&str>, argv: &[String]) -> u8 {
     let result = std::env::current_dir()
         .map_err(anyhow::Error::from)
@@ -169,29 +182,21 @@ fn run_check(args: CheckArgs) -> u8 {
             return exit::ERROR;
         }
     };
-    let report = match check::run(&cwd, &options) {
-        Ok(report) => report,
-        Err(e) => Report::error(format!("{e:#}")),
-    };
+    let report = check::report(&cwd, &options);
     if report.gate.status == GateStatus::Error {
         for reason in &report.gate.reasons {
             eprintln!("titer: {reason}");
         }
     }
-    let outputs = [
-        (
-            &args.markdown,
-            crate::summary::markdown(&report, args.link_base.as_deref(), args.commit.as_deref()),
-        ),
-        (&args.annotations, crate::summary::annotations(&report)),
-    ];
-    for (path, text) in outputs {
-        if let Some(path) = path
-            && let Err(e) = std::fs::write(path, text)
-        {
-            eprintln!("titer: cannot write {}: {e}", path.display());
-            return exit::ERROR;
-        }
+    let outputs = crate::summary::Outputs {
+        markdown: args.markdown,
+        link_base: args.link_base,
+        commit: args.commit,
+        annotations: args.annotations,
+    };
+    if let Err(e) = outputs.write(&report) {
+        eprintln!("titer: {e:#}");
+        return exit::ERROR;
     }
     let mut stdout = std::io::stdout().lock();
     let written = if args.json {

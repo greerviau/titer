@@ -2,6 +2,9 @@
 //! request comment, and GitHub workflow commands that annotate lines in the diff.
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use anyhow::Context as _;
 
 use crate::report::{
     Finding, FindingKind, GateStatus, HeadStatus, Mutant, MutantOutcome, Report, Tier, Verdict,
@@ -19,6 +22,34 @@ const FAILURE_CHARS: usize = 200;
 /// Follows "this code" for a survivor whose mutated code is unchanged from base.
 const UNCHANGED: &str =
     "is also in the base lines the change replaces, so it may predate the change";
+
+/// The files `check` writes besides its report.
+#[derive(Debug, Clone, Default)]
+pub struct Outputs {
+    /// The Markdown summary.
+    pub markdown: Option<PathBuf>,
+    /// Passed to [`markdown`].
+    pub link_base: Option<String>,
+    /// Passed to [`markdown`].
+    pub commit: Option<String>,
+    /// The GitHub workflow commands from [`annotations`].
+    pub annotations: Option<PathBuf>,
+}
+
+impl Outputs {
+    pub fn write(&self, report: &Report) -> anyhow::Result<()> {
+        if let Some(path) = &self.markdown {
+            let text = markdown(report, self.link_base.as_deref(), self.commit.as_deref());
+            std::fs::write(path, text)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+        }
+        if let Some(path) = &self.annotations {
+            std::fs::write(path, annotations(report))
+                .with_context(|| format!("cannot write {}", path.display()))?;
+        }
+        Ok(())
+    }
+}
 
 /// A Markdown summary. With `link_base`, such as
 /// `https://github.com/owner/repo/blob/<sha>`, file locations link to that commit. With

@@ -83,7 +83,7 @@ The exit code tells the caller what happened:
 | 1 | The gate fails. By default, this means the change is unproven: no changed test fails on base, and the tests catch none of the mutants. |
 | 2 | The check could not run. Common causes are a changed test that fails on head, a config error, and a git error. |
 
-Agents should run `titer check --json` and read the JSON report. See the [CLI reference](docs/cli.md) for all options and the report format.
+Agents should run `titer check --json` and read the JSON report, or call the `check` tool that `titer mcp` serves to MCP clients. See the [CLI reference](docs/cli.md) for all options and the report format.
 
 Common options:
 

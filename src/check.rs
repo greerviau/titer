@@ -47,6 +47,11 @@ impl Context {
     }
 }
 
+/// Runs a check from `cwd`. A check that cannot run gives a report whose gate is error.
+pub fn report(cwd: &Path, options: &CheckOptions) -> Report {
+    run(cwd, options).unwrap_or_else(|e| Report::error(format!("{e:#}")))
+}
+
 /// Runs a check from `cwd`, which must be inside a git checkout that has opted in.
 pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     let started = Instant::now();
