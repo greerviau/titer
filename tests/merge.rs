@@ -234,3 +234,70 @@ fn canaries_that_survive_in_every_runner_make_the_merged_gate_error() {
         "{report:#}"
     );
 }
+
+#[test]
+fn a_budget_that_cuts_one_runner_short_leaves_the_others_their_own() {
+    let repo = two_runner_repo();
+    // Every mutant of the condition makes pause(1) sleep past the budget.
+    repo.write(
+        "api/app.py",
+        "import time\n\n\ndef pause(x):\n    if x > 0:\n        time.sleep(60)\n    return x\n",
+    )
+    .write(
+        "api/tests/test_clamp.py",
+        "from app import pause\n\n\ndef test_pause():\n    assert pause(-1) == -1\n",
+    )
+    .write("nlp/app.py", "def scale(x):\n    return x + x\n")
+    .write(
+        "nlp/tests/test_scale.py",
+        "from app import scale\n\n\ndef test_doubles():\n    assert scale(3) == 6\n",
+    );
+
+    let report = assert_merge_matches_full_check(
+        &repo,
+        &["--only", "mutate", "--budget", "6s", "--workers", "1"],
+    );
+
+    let outcomes = |runner: &str| -> Vec<String> {
+        report["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["runner"] == runner)
+            .map(|m| m["outcome"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(outcomes("api").iter().all(|o| o == "not_run"), "{report:#}");
+    assert!(outcomes("nlp").iter().any(|o| o == "killed"), "{report:#}");
+}
+
+#[test]
+fn every_runner_whose_suite_fails_on_head_is_named_after_merge() {
+    let repo = Fixture::new();
+    let python = fixture_python();
+    let mut config = String::new();
+    for runner in ["api", "nlp"] {
+        config.push_str(&format!(
+            "[[runner]]\nname = \"{runner}\"\nkind = \"pytest\"\ncwd = \"{runner}\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n\n"
+        ));
+        repo.write(&format!("{runner}/app.py"), SCALE_BASE).write(
+            &format!("{runner}/tests/test_app.py"),
+            "def test_failure():\n    assert False\n",
+        );
+    }
+    repo.write("titer.toml", &config);
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    for runner in ["api", "nlp"] {
+        repo.write(&format!("{runner}/app.py"), SCALE_HEAD);
+    }
+
+    let report = assert_merge_matches_full_check(&repo, &["--only", "mutate"]);
+
+    assert_eq!(report["gate"]["status"], "error");
+    let reasons = report["gate"]["reasons"].to_string();
+    assert!(
+        reasons.contains("\\\"api\\\"") && reasons.contains("\\\"nlp\\\""),
+        "{reasons}"
+    );
+}

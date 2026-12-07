@@ -176,7 +176,7 @@ pub struct ChangedFunction {
     pub function: FunctionDef,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Detection {
     /// Changed tests, in file then line order.
     pub tests: Vec<TestCase>,

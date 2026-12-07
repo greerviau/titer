@@ -79,6 +79,7 @@ pub fn merge(partials: Vec<Report>) -> anyhow::Result<Report> {
     merged.tests.sort_by(|a, b| a.file.cmp(&b.file));
     merged.mutants = budget_order(merged.mutants, |m| (m.file.clone(), m.line));
     unloaded.sort();
+    errors.sort();
 
     match stopped {
         // Head runs before prove and mutate, so a full check has only head results.

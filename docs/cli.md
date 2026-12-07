@@ -45,7 +45,7 @@ titer check [OPTIONS]
 | `--only TIERS` | Runs only these tiers, comma separated: `scan`, `prove`, `mutate`, `crap`. |
 | `--runner NAME` | Checks only this runner from `titer.toml` and prints a [partial report](#titer-merge). Repeat it for more runners. A name that `titer.toml` does not define exits 2. |
 | `--json` | Prints the JSON report on stdout instead of the text summary. |
-| `--budget DURATION` | The deadline for mutation, counted from the start of the check, for example `120s` or `3m`. titer stops every canary, mutant, and survivor follow-up run at the deadline, and mutants they leave unfinished are `not_run`. The head and base test runs keep their own timeouts, so a check can run longer. |
+| `--budget DURATION` | The deadline for each runner's mutation, counted from the start of that runner's pass, for example `120s` or `3m`. A check runs its runners one after another, so a check with several runners can take that long for each. titer stops every canary, mutant, and survivor follow-up run at the deadline, and mutants they leave unfinished are `not_run`. The head and base test runs keep their own timeouts, so a check can run longer. |
 | `--workers N` | The number of mutation workers. Defaults to a value sized from cores and memory. |
 | `--mutants FILE` | Adds agent-written mutants from a JSON lines file. |
 | `--coverage FILE` | A coverage file for CRAP: lcov, Cobertura XML, or coverage.py JSON. |
@@ -60,7 +60,7 @@ titer check [OPTIONS]
 titer merge [OPTIONS] FILE...
 ```
 
-`merge` combines partial reports into one report and its gate. Run `titer check --runner NAME --json` once per runner, for example in one CI job each, save each report, and pass them all to `merge`. When the reports cover every runner, the merged report and gate are the ones a full `titer check` gives, apart from timing. Its `timing` adds up the partials' durations.
+`merge` combines partial reports into one report and its gate. Run `titer check --runner NAME --json` once per runner, for example in one CI job each, save each report, and pass them all to `merge`. When the reports cover every runner, the merged report and gate are the ones a full `titer check` gives, apart from timing: a full check runs the same pass for each runner. Where the budget stops mutation partway, which mutants finish depends on wall-clock time, in any two runs. Its `timing` adds up the partials' durations.
 
 A partial report's gate only reports errors, such as a changed test that fails on head, so `check --runner` exits 0 or 2. Its `partial` field holds what `merge` needs to decide the gate: the runners it covers, whether their changes touch source, the `[gate]` rules, where the check stopped with an error, and its canaries. `merge` evaluates the gate once, on the merged report, the way a full check does:
 

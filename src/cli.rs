@@ -68,8 +68,8 @@ struct CheckArgs {
     /// Repeat it for more runners.
     #[arg(long = "runner", value_name = "NAME")]
     runners: Vec<String>,
-    /// Deadline for mutation, counted from the start of the check, for example 120s or 3m.
-    /// Canary, mutant, and follow-up runs stop at it. The head and base runs keep their own
+    /// Deadline for each runner's mutation, counted from the start of its pass, for example
+    /// 120s or 3m. Canary, mutant, and follow-up runs stop at it. The head and base runs keep their own
     /// timeouts.
     #[arg(long, value_parser = humantime::parse_duration)]
     budget: Option<Duration>,
@@ -212,7 +212,6 @@ fn run_merge(files: &[PathBuf], args: &OutputArgs) -> u8 {
     emit(&report, args)
 }
 
-/// Writes the report's outputs and returns the exit code.
 fn emit(report: &Report, args: &OutputArgs) -> u8 {
     if report.gate.status == GateStatus::Error {
         for reason in &report.gate.reasons {

@@ -43,4 +43,17 @@ impl Session {
             changes,
         })
     }
+
+    /// The same snapshot with its own run dir, for one pass of a check.
+    pub fn fork(&self) -> anyhow::Result<Session> {
+        Ok(Session {
+            git: self.git.clone(),
+            config: self.config.clone(),
+            run_dir: RunDir::create()?,
+            base_ref: self.base_ref.clone(),
+            base_sha: self.base_sha.clone(),
+            head_tree: self.head_tree.clone(),
+            changes: self.changes.clone(),
+        })
+    }
 }

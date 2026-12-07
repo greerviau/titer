@@ -539,7 +539,7 @@ fn the_budget_kills_a_running_mutant_and_its_follow_up() {
         not_run.into_iter().all(|m| m["duration_ms"].is_null()),
         "{report:#}"
     );
-    // The report's total counts from the start of the check, as the budget does.
+    // The report's total counts from the start of the runner's pass, as the budget does.
     let total = report["timing"]["total_ms"].as_u64().unwrap();
     assert!(
         total < 10_000,

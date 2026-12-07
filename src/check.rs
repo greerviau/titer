@@ -60,16 +60,6 @@ impl Context {
 /// `options.runners`, it returns the partial report for those runners, which `merge`
 /// combines with the others; otherwise the full report with its gate.
 pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
-    let report = run_partial(cwd, options)?;
-    if options.runners.is_empty() {
-        merge::merge(vec![report])
-    } else {
-        Ok(report)
-    }
-}
-
-fn run_partial(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
-    let started = Instant::now();
     process::install_signal_handlers()?;
     let session = Session::open(cwd, options.base.as_deref())?;
     let runners: Vec<Runner> = session
@@ -91,12 +81,43 @@ fn run_partial(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
             );
         }
     }
-    let covered: Vec<bool> = runners
-        .iter()
-        .map(|r| options.runners.is_empty() || options.runners.iter().any(|n| n == r.name()))
-        .collect();
     // Detection classifies with every runner, since the deepest runner dir owns a file.
-    let mut detection = detect::detect(&session, &runners)?;
+    let detection = detect::detect(&session, &runners)?;
+    if !options.runners.is_empty() {
+        let covered = runners
+            .iter()
+            .map(|r| options.runners.iter().any(|n| n == r.name()))
+            .collect();
+        return run_pass(session, runners, detection, options, covered);
+    }
+    // A full check runs each runner as its own pass, with its own budget and workers, exactly
+    // as `--runner` does, so that merging per-runner reports gives the same result.
+    let mut passes = Vec::new();
+    for i in 0..runners.len() {
+        let covered = (0..runners.len()).map(|j| j == i).collect();
+        passes.push(run_pass(
+            session.fork()?,
+            runners.clone(),
+            detection.clone(),
+            options,
+            covered,
+        )?);
+    }
+    if passes.is_empty() {
+        passes.push(run_pass(session, runners, detection, options, Vec::new())?);
+    }
+    merge::merge(passes)
+}
+
+/// Checks the covered runners and returns their partial report.
+fn run_pass(
+    session: Session,
+    runners: Vec<Runner>,
+    mut detection: Detection,
+    options: &CheckOptions,
+    covered: Vec<bool>,
+) -> anyhow::Result<Report> {
+    let started = Instant::now();
     detection.retain_runners(&runners, |r| covered[r]);
     let budget = options.budget.unwrap_or(session.config.mutate.budget);
     let ctx = Context {
