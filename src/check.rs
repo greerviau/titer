@@ -83,17 +83,15 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     }
     // Detection classifies with every runner, since the deepest runner dir owns a file.
     let detection = detect::detect(&session, &runners)?;
-    if !options.runners.is_empty() {
-        let covered = runners
-            .iter()
-            .map(|r| options.runners.iter().any(|n| n == r.name()))
-            .collect();
-        return run_pass(session, runners, detection, options, covered);
-    }
-    // A full check runs each runner as its own pass, with its own budget and workers, exactly
-    // as `--runner` does, so that merging per-runner reports gives the same result.
+    // Each runner gets its own pass, with its own budget and workers, whether a full check or
+    // `--runner` runs it, so that merging per-runner reports gives the full check's result.
     let mut passes = Vec::new();
     for i in 0..runners.len() {
+        let selected =
+            options.runners.is_empty() || options.runners.iter().any(|n| n == runners[i].name());
+        if !selected {
+            continue;
+        }
         let covered = (0..runners.len()).map(|j| j == i).collect();
         passes.push(run_pass(
             session.fork()?,
@@ -106,7 +104,11 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     if passes.is_empty() {
         passes.push(run_pass(session, runners, detection, options, Vec::new())?);
     }
-    merge::merge(passes)
+    if options.runners.is_empty() {
+        merge::merge(passes)
+    } else {
+        merge::combine(passes)
+    }
 }
 
 /// Checks the covered runners and returns their partial report.
@@ -234,12 +236,6 @@ fn run_pass(
         let tier_started = Instant::now();
         crap_tier(&ctx, &mut report)?;
         report.timing.crap_ms = Some(elapsed_ms(tier_started));
-    }
-    if report.gate.status != crate::report::GateStatus::Error {
-        report.gate.reasons = vec![
-            "a partial report: titer merge combines it with the other runners' reports and decides the gate"
-                .to_string(),
-        ];
     }
     report.timing.total_ms = elapsed_ms(started);
     Ok(report)

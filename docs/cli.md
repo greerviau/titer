@@ -43,7 +43,7 @@ titer check [OPTIONS]
 |---|---|
 | `--base REF` | The base ref. Defaults to `base` in `titer.toml`, then to the remote default branch. |
 | `--only TIERS` | Runs only these tiers, comma separated: `scan`, `prove`, `mutate`, `crap`. |
-| `--runner NAME` | Checks only this runner from `titer.toml` and prints a [partial report](#titer-merge). Repeat it for more runners. A name that `titer.toml` does not define exits 2. |
+| `--runner NAME` | Checks only this runner from `titer.toml` and prints a [partial report](#titer-merge). Repeat it for more runners: each runs as its own pass with its own budget, as in a full check, and the report covers them all. A name that `titer.toml` does not define exits 2. |
 | `--json` | Prints the JSON report on stdout instead of the text summary. |
 | `--budget DURATION` | The deadline for each runner's mutation, counted from the start of that runner's pass, for example `120s` or `3m`. A check runs its runners one after another, so a check with several runners can take that long for each. titer stops every canary, mutant, and survivor follow-up run at the deadline, and mutants they leave unfinished are `not_run`. The head and base test runs keep their own timeouts, so a check can run longer. |
 | `--workers N` | The number of mutation workers. Defaults to a value sized from cores and memory. |

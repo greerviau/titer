@@ -248,7 +248,10 @@ fn the_skill_says_what_budget_limits_and_when_crap_has_scores() {
     assert!(run.contains("`--budget"), "{run}");
     assert!(run.contains("limits mutation only"), "{run}");
     assert!(run.contains("hard deadline"), "{run}");
-    assert!(run.contains("from the start of each runner's pass"), "{run}");
+    assert!(
+        run.contains("from the start of each runner's pass"),
+        "{run}"
+    );
     assert!(run.contains("`--only scan,prove`"), "{run}");
     assert!(!run.contains("makes it shorter"), "{run}");
     let report = skill_section(&skill, "## Read the report");

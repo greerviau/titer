@@ -3,7 +3,8 @@
 //! The merge orders every list by what its items hold, not by which report they came from,
 //! and a check that stops in one runner stops them all, so merging the partials of every
 //! runner gives the report of one full check. A full check is itself the merge of one
-//! partial that covers every runner.
+//! partial per runner, and `check --runner` with several runners combines one partial per
+//! runner without deciding the gate.
 
 use anyhow::bail;
 
@@ -16,6 +17,52 @@ use crate::report::{Gate, GateStatus, HeadStatus, Partial, Report, Stop, Tier, T
 /// that are not partial, that differ in base, head tree, tiers, or gate rules, or that
 /// cover the same runner twice.
 pub fn merge(partials: Vec<Report>) -> anyhow::Result<Report> {
+    let mut merged = combine(partials)?;
+    let partial = merged
+        .partial
+        .take()
+        .expect("combine returns a partial report");
+    match partial.stopped {
+        // Head runs before prove and mutate, so a full check has only head results.
+        Some(Stop::Head) => {
+            for test in &mut merged.tests {
+                test.verdict = None;
+                if test.head != HeadStatus::Red {
+                    test.exception_type = None;
+                    test.message = None;
+                }
+            }
+            merged.mutants.clear();
+            merged.crap.clear();
+            merged.warnings.truncate(partial.warnings_before_head);
+            merged.warnings.sort();
+            merged.gate = gate::head_not_green(&merged.tests)
+                .expect("a partial stopped at head has a red test");
+        }
+        Some(Stop::Mutate) => {
+            merged.mutants.clear();
+            merged.crap.clear();
+            merged.warnings.truncate(partial.warnings_before_head);
+            merged.warnings.sort();
+        }
+        None => {
+            merged.warnings.sort();
+            if !merged.tiers.contains(&Tier::Prove) {
+                merged.tests.clear();
+            }
+            merged.gate = Gate::pass();
+            match gate::canaries_unloaded(partial.canaries, &partial.unloaded) {
+                Some(error) => merged.gate = error,
+                None => gate::evaluate(&mut merged, &partial.gate, partial.touches_source),
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Combines partial reports of one snapshot into one partial report that covers all their
+/// runners, and leaves the gate to `merge`. Refuses what `merge` refuses.
+pub fn combine(partials: Vec<Report>) -> anyhow::Result<Report> {
     let Some(first) = partials.first() else {
         bail!("no reports to merge");
     };
@@ -45,80 +92,71 @@ pub fn merge(partials: Vec<Report>) -> anyhow::Result<Report> {
         parts.push(partial);
     }
 
-    let mut merged = Report::new();
-    merged.base_ref = first.base_ref.clone();
-    merged.base_sha = first.base_sha.clone();
-    merged.head_tree = first.head_tree.clone();
-    merged.tiers = first.tiers.clone();
     let stopped = parts.iter().filter_map(|p| p.stopped).min();
+    let mut combined = Report::new();
+    combined.base_ref = first.base_ref.clone();
+    combined.base_sha = first.base_sha.clone();
+    combined.head_tree = first.head_tree.clone();
+    combined.tiers = first.tiers.clone();
     let mut errors = Vec::new();
-    let mut canaries = 0;
-    let mut unloaded = Vec::new();
+    // Warnings from before the head run come first, so a later merge that stops keeps them.
+    let mut early = Vec::new();
+    let mut late = Vec::new();
+    let mut summary = Partial {
+        runners: Vec::new(),
+        touches_source: false,
+        gate: parts[0].gate.clone(),
+        stopped,
+        warnings_before_head: 0,
+        canaries: 0,
+        unloaded: Vec::new(),
+    };
     for (report, partial) in partials.iter().zip(&parts) {
         if partial.stopped == stopped && report.gate.status == GateStatus::Error {
             union(&mut errors, &report.gate.reasons);
         }
-        let warnings = match stopped {
-            Some(_) => &report.warnings[..partial.warnings_before_head.min(report.warnings.len())],
-            None => &report.warnings[..],
-        };
-        union(&mut merged.warnings, warnings);
-        canaries += partial.canaries;
-        unloaded.extend(partial.unloaded.iter().cloned());
-        union(&mut merged.not_analyzed, &report.not_analyzed);
-        union(&mut merged.findings, &report.findings);
-        union(&mut merged.crap, &report.crap);
-        merged.tests.extend(report.tests.iter().cloned());
-        merged.mutants.extend(report.mutants.iter().cloned());
-        merged.timing = add(&merged.timing, &report.timing);
+        let split = partial.warnings_before_head.min(report.warnings.len());
+        union(&mut early, &report.warnings[..split]);
+        union(&mut late, &report.warnings[split..]);
+        summary.runners.extend(partial.runners.iter().cloned());
+        summary.touches_source |= partial.touches_source;
+        summary.canaries += partial.canaries;
+        summary.unloaded.extend(partial.unloaded.iter().cloned());
+        union(&mut combined.not_analyzed, &report.not_analyzed);
+        union(&mut combined.findings, &report.findings);
+        union(&mut combined.crap, &report.crap);
+        combined.tests.extend(report.tests.iter().cloned());
+        combined.mutants.extend(report.mutants.iter().cloned());
+        combined.timing = add(&combined.timing, &report.timing);
     }
-    merged.warnings.sort();
-    merged.not_analyzed.sort();
-    merged.findings.sort_by(|a, b| a.file.cmp(&b.file));
-    merged.crap.sort_by(|a, b| a.file.cmp(&b.file));
-    merged.tests.sort_by(|a, b| a.file.cmp(&b.file));
-    merged.mutants = budget_order(merged.mutants, |m| (m.file.clone(), m.line));
-    unloaded.sort();
+    early.sort();
+    late.sort();
+    summary.warnings_before_head = early.len();
+    combined.warnings = early;
+    union(&mut combined.warnings, &late);
+    combined.not_analyzed.sort();
+    combined.findings.sort_by(|a, b| a.file.cmp(&b.file));
+    combined.crap.sort_by(|a, b| a.file.cmp(&b.file));
+    combined.tests.sort_by(|a, b| a.file.cmp(&b.file));
+    combined.mutants = budget_order(combined.mutants, |m| (m.file.clone(), m.line));
+    summary.unloaded.sort();
     errors.sort();
-
-    match stopped {
-        // Head runs before prove and mutate, so a full check has only head results.
-        Some(Stop::Head) => {
-            for test in &mut merged.tests {
-                test.verdict = None;
-                if test.head != HeadStatus::Red {
-                    test.exception_type = None;
-                    test.message = None;
-                }
-            }
-            merged.mutants.clear();
-            merged.crap.clear();
-            merged.gate = gate::head_not_green(&merged.tests)
-                .expect("a partial stopped at head has a red test");
+    combined.gate = if errors.is_empty() {
+        let mut gate = Gate::pass();
+        gate.reasons = vec![
+            "a partial report: titer merge combines it with the other runners' reports and decides the gate"
+                .to_string(),
+        ];
+        gate
+    } else {
+        Gate {
+            status: GateStatus::Error,
+            exit_code: exit::ERROR,
+            reasons: errors,
         }
-        Some(Stop::Mutate) => {
-            merged.mutants.clear();
-            merged.crap.clear();
-            merged.gate = Gate {
-                status: GateStatus::Error,
-                exit_code: exit::ERROR,
-                reasons: errors,
-            };
-        }
-        None => {
-            if !merged.tiers.contains(&Tier::Prove) {
-                merged.tests.clear();
-            }
-            match gate::canaries_unloaded(canaries, &unloaded) {
-                Some(error) => merged.gate = error,
-                None => {
-                    let touches_source = parts.iter().any(|p| p.touches_source);
-                    gate::evaluate(&mut merged, &parts[0].gate, touches_source);
-                }
-            }
-        }
-    }
-    Ok(merged)
+    };
+    combined.partial = Some(summary);
+    Ok(combined)
 }
 
 /// Adds the items of `from` that `into` does not hold as often. Items that every runner

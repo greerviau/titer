@@ -68,24 +68,35 @@ fn merge(repo: &Fixture, files: &[&Path]) -> std::process::Output {
     cmd.output().unwrap()
 }
 
-/// Asserts that merging a partial per runner gives the full check's report, apart from
-/// timing, and its exit code. Returns the merged report.
+/// Asserts that merging a partial per runner, and merging one partial from
+/// `--runner api --runner nlp`, each give the full check's report, apart from timing, and
+/// its exit code. Returns the merged report.
 fn assert_merge_matches_full_check(repo: &Fixture, extra: &[&str]) -> Value {
     let mut args = vec!["check", "--base", "main", "--json"];
     args.extend(extra);
     let full = repo.titer(&args);
+    let full_report = without_timing(stdout_json(&full));
     let (api, _) = partial(repo, "api", extra);
     let (nlp, _) = partial(repo, "nlp", extra);
     let merged = merge(repo, &[&nlp, &api]);
+    args.extend(["--runner", "api", "--runner", "nlp"]);
+    let both = repo.titer(&args);
+    let both_path = repo.scratch().join("both.json");
+    std::fs::write(&both_path, &both.stdout).unwrap();
+    let both_report = stdout_json(&both);
+    let merged_both = merge(repo, &[&both_path]);
 
-    let merged_report = stdout_json(&merged);
-    assert_schema_valid(&merged_report);
-    assert_eq!(merged.status.code(), full.status.code());
     assert_eq!(
-        without_timing(merged_report.clone()),
-        without_timing(stdout_json(&full))
+        both_report["partial"]["runners"],
+        serde_json::json!(["api", "nlp"])
     );
-    merged_report
+    for output in [&merged, &merged_both] {
+        let report = stdout_json(output);
+        assert_schema_valid(&report);
+        assert_eq!(output.status.code(), full.status.code());
+        assert_eq!(without_timing(report), full_report);
+    }
+    stdout_json(&merged)
 }
 
 #[test]
