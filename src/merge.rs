@@ -36,8 +36,11 @@ pub fn merge(partials: Vec<Report>) -> anyhow::Result<Report> {
             merged.crap.clear();
             merged.warnings.truncate(partial.warnings_before_head);
             merged.warnings.sort();
-            merged.gate = gate::head_not_green(&merged.tests)
-                .expect("a partial stopped at head has a red test");
+            merged.gate = gate::head_not_green(&merged.tests).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "a report to merge stopped at head but has no test that fails there"
+                )
+            })?;
         }
         Some(Stop::Mutate) => {
             merged.mutants.clear();

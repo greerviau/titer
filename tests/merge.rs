@@ -264,22 +264,37 @@ fn a_budget_that_cuts_one_runner_short_leaves_the_others_their_own() {
         "from app import scale\n\n\ndef test_doubles():\n    assert scale(3) == 6\n",
     );
 
-    let report = assert_merge_matches_full_check(
-        &repo,
-        &["--only", "mutate", "--budget", "6s", "--workers", "1"],
-    );
+    let extra = ["--only", "mutate", "--budget", "6s", "--workers", "1"];
+    let mut args = vec!["check", "--base", "main", "--json"];
+    args.extend(extra);
+    let full = repo.titer(&args);
+    let (api, _) = partial(&repo, "api", &extra);
+    let (nlp, _) = partial(&repo, "nlp", &extra);
+    let separate = merge(&repo, &[&api, &nlp]);
+    args.extend(["--runner", "api", "--runner", "nlp"]);
+    let both = repo.titer(&args);
+    let both_path = repo.scratch().join("both.json");
+    std::fs::write(&both_path, &both.stdout).unwrap();
+    let together = merge(&repo, &[&both_path]);
 
-    let outcomes = |runner: &str| -> Vec<String> {
-        report["mutants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["runner"] == runner)
-            .map(|m| m["outcome"].as_str().unwrap().to_string())
-            .collect()
-    };
-    assert!(outcomes("api").iter().all(|o| o == "not_run"), "{report:#}");
-    assert!(outcomes("nlp").iter().any(|o| o == "killed"), "{report:#}");
+    // Where the budget cuts a run short, outcomes depend on wall-clock time, so each run is
+    // checked for what the per-runner budget guarantees rather than compared with the others.
+    for output in [&full, &separate, &together] {
+        let report = stdout_json(output);
+        let outcomes = |runner: &str| -> Vec<String> {
+            report["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["runner"] == runner)
+                .map(|m| m["outcome"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(output.status.code(), Some(0), "{report:#}");
+        assert!(!outcomes("api").is_empty(), "{report:#}");
+        assert!(outcomes("api").iter().all(|o| o == "not_run"), "{report:#}");
+        assert!(outcomes("nlp").iter().any(|o| o == "killed"), "{report:#}");
+    }
 }
 
 #[test]
@@ -311,4 +326,18 @@ fn every_runner_whose_suite_fails_on_head_is_named_after_merge() {
         reasons.contains("\\\"api\\\"") && reasons.contains("\\\"nlp\\\""),
         "{reasons}"
     );
+}
+
+#[test]
+fn merge_refuses_a_partial_stopped_at_head_without_a_failing_test() {
+    let repo = two_runner_repo();
+    let (path, mut report) = partial(&repo, "api", &["--only", "scan"]);
+    report["partial"]["stopped"] = serde_json::json!("head");
+    std::fs::write(&path, report.to_string()).unwrap();
+
+    let output = merge(&repo, &[&path]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stopped at head"), "stderr: {stderr}");
 }
