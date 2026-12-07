@@ -46,15 +46,6 @@ impl HeadRun {
             .map(|(_, c)| c.clone())
             .collect()
     }
-
-    pub fn red(&self) -> Vec<&TestCase> {
-        self.cases
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.status(*i) == HeadStatus::Red)
-            .map(|(_, c)| c)
-            .collect()
-    }
 }
 
 /// Runs each runner's changed tests on head.

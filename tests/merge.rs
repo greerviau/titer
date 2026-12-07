@@ -68,34 +68,39 @@ fn merge(repo: &Fixture, files: &[&Path]) -> std::process::Output {
     cmd.output().unwrap()
 }
 
+/// Asserts that merging a partial per runner gives the full check's report, apart from
+/// timing, and its exit code. Returns the merged report.
+fn assert_merge_matches_full_check(repo: &Fixture, extra: &[&str]) -> Value {
+    let mut args = vec!["check", "--base", "main", "--json"];
+    args.extend(extra);
+    let full = repo.titer(&args);
+    let (api, _) = partial(repo, "api", extra);
+    let (nlp, _) = partial(repo, "nlp", extra);
+    let merged = merge(repo, &[&nlp, &api]);
+
+    let merged_report = stdout_json(&merged);
+    assert_schema_valid(&merged_report);
+    assert_eq!(merged.status.code(), full.status.code());
+    assert_eq!(
+        without_timing(merged_report.clone()),
+        without_timing(stdout_json(&full))
+    );
+    merged_report
+}
+
 #[test]
 fn merging_a_partial_per_runner_matches_one_full_check() {
     let repo = two_runner_repo();
 
-    let full = repo.titer(&["check", "--base", "main", "--json", "--workers", "2"]);
-    let (api, api_report) = partial(&repo, "api", &["--workers", "2"]);
-    let (nlp, _) = partial(&repo, "nlp", &["--workers", "2"]);
-    let merged = merge(&repo, &[&nlp, &api]);
+    let merged_report = assert_merge_matches_full_check(&repo, &["--workers", "2"]);
+    let (_, api_report) = partial(&repo, "api", &["--only", "scan"]);
 
-    let full_report = stdout_json(&full);
-    assert_eq!(full_report["gate"]["status"], "fail", "{full_report:#}");
+    assert_eq!(merged_report["gate"]["status"], "fail", "{merged_report:#}");
     assert_schema_valid(&api_report);
     assert_eq!(api_report["partial"]["runners"], serde_json::json!(["api"]));
-    assert_eq!(api_report["base_sha"], full_report["base_sha"]);
-    assert_eq!(api_report["head_tree"], full_report["head_tree"]);
-    assert_eq!(api_report["tiers"], full_report["tiers"]);
-    assert!(
-        api_report["tests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["runner"] == "api"),
-        "{api_report:#}"
-    );
-    let merged_report = stdout_json(&merged);
-    assert_schema_valid(&merged_report);
-    assert_eq!(merged.status.code(), full.status.code());
-    assert_eq!(without_timing(merged_report), without_timing(full_report));
+    assert_eq!(api_report["base_sha"], merged_report["base_sha"]);
+    assert_eq!(api_report["head_tree"], merged_report["head_tree"]);
+    assert_eq!(api_report["tiers"], serde_json::json!(["scan"]));
 }
 
 #[test]
@@ -153,26 +158,79 @@ fn merge_refuses_a_runner_covered_twice() {
 }
 
 #[test]
-fn a_partial_whose_head_is_not_green_makes_the_merged_gate_error() {
+fn a_partial_whose_head_is_not_green_stops_every_runner_after_merge() {
     let repo = two_runner_repo();
     repo.write(
         "api/tests/test_clamp.py",
         "from app import clamp\n\n\ndef test_clamps_high_values():\n    assert clamp(5, 3) == 4\n",
+    )
+    .write(
+        "nlp/tests/test_scale.py",
+        "from app import scale\n\n\ndef test_doubles():\n    assert scale(2) == 4\n    assert scale(-1) == 0\n",
     );
-    let (api, api_report) = partial(&repo, "api", &["--only", "prove"]);
-    let (nlp, _) = partial(&repo, "nlp", &["--only", "prove"]);
 
-    let output = merge(&repo, &[&api, &nlp]);
+    let report = assert_merge_matches_full_check(&repo, &["--only", "prove"]);
 
-    assert_eq!(api_report["gate"]["status"], "error");
-    assert_eq!(output.status.code(), Some(2));
-    let report = stdout_json(&output);
     assert_eq!(report["gate"]["status"], "error");
+    // nlp's test is green on head, but a full check gives no verdict once api fails there.
+    assert!(
+        report["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["runner"] == "nlp")
+    );
+    assert!(
+        report["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["verdict"].is_null()),
+        "{report:#}"
+    );
     assert!(
         report["gate"]["reasons"][0]
             .as_str()
             .unwrap()
             .contains("head is not green"),
+        "{report:#}"
+    );
+}
+
+#[test]
+fn a_runner_whose_tests_never_load_its_module_is_not_an_error_when_another_loads_its_own() {
+    let repo = two_runner_repo();
+    // nlp's changed test no longer imports the module that its change mutates.
+    repo.write(
+        "nlp/tests/test_scale.py",
+        "def test_doubles():\n    assert 2 * 2 == 4\n",
+    );
+
+    let report = assert_merge_matches_full_check(&repo, &["--only", "mutate", "--workers", "2"]);
+
+    assert_eq!(report["gate"]["status"], "pass", "{report:#}");
+}
+
+#[test]
+fn canaries_that_survive_in_every_runner_make_the_merged_gate_error() {
+    let repo = two_runner_repo();
+    repo.write(
+        "api/tests/test_clamp.py",
+        "def test_unrelated():\n    assert True\n",
+    )
+    .write(
+        "nlp/tests/test_scale.py",
+        "def test_doubles():\n    assert 2 * 2 == 4\n",
+    );
+
+    let report = assert_merge_matches_full_check(&repo, &["--only", "mutate", "--workers", "2"]);
+
+    assert_eq!(report["gate"]["status"], "error");
+    assert!(
+        report["gate"]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("canary survived in every mutated module (api/app.py, nlp/app.py)"),
         "{report:#}"
     );
 }

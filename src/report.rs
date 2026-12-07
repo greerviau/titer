@@ -32,7 +32,8 @@ pub struct Report {
     pub crap: Vec<CrapScore>,
     pub timing: Timing,
     /// Present on a partial report from `titer check --runner`. Its gate reports only
-    /// errors; `titer merge` decides the gate.
+    /// errors; `titer merge` decides the gate. Its `tests` hold head results when prove did
+    /// not run.
     pub partial: Option<Partial>,
 }
 
@@ -81,6 +82,25 @@ pub struct Partial {
     pub touches_source: bool,
     /// The `[gate]` rules from titer.toml.
     pub gate: GateConfig,
+    /// Where the check stopped with an error. A full check stops every runner there.
+    pub stopped: Option<Stop>,
+    /// How many of `warnings` came before the head run; a check that stops keeps only these.
+    pub warnings_before_head: usize,
+    /// Modules whose canary ran.
+    pub canaries: usize,
+    /// Modules whose canary survived: the selected tests never load them.
+    pub unloaded: Vec<String>,
+}
+
+#[derive(
+    Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+    /// A changed test fails on head.
+    Head,
+    /// Mutation could not run.
+    Mutate,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash)]

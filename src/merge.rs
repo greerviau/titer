@@ -1,15 +1,16 @@
 //! Merging partial reports, each from `titer check --runner`, into one report and its gate.
 //!
 //! The merge orders every list by what its items hold, not by which report they came from,
-//! so merging the partials of every runner gives the report of one full check. A full check
-//! is itself the merge of one partial that covers every runner.
+//! and a check that stops in one runner stops them all, so merging the partials of every
+//! runner gives the report of one full check. A full check is itself the merge of one
+//! partial that covers every runner.
 
 use anyhow::bail;
 
 use crate::exit;
 use crate::gate;
 use crate::mutate::operators::budget_order;
-use crate::report::{Gate, GateStatus, Partial, Report, Timing};
+use crate::report::{Gate, GateStatus, HeadStatus, Partial, Report, Stop, Tier, Timing};
 
 /// Combines partial reports of one snapshot and evaluates the gate once. Refuses reports
 /// that are not partial, that differ in base, head tree, tiers, or gate rules, or that
@@ -49,12 +50,21 @@ pub fn merge(partials: Vec<Report>) -> anyhow::Result<Report> {
     merged.base_sha = first.base_sha.clone();
     merged.head_tree = first.head_tree.clone();
     merged.tiers = first.tiers.clone();
+    let stopped = parts.iter().filter_map(|p| p.stopped).min();
     let mut errors = Vec::new();
-    for report in &partials {
-        if report.gate.status == GateStatus::Error {
+    let mut canaries = 0;
+    let mut unloaded = Vec::new();
+    for (report, partial) in partials.iter().zip(&parts) {
+        if partial.stopped == stopped && report.gate.status == GateStatus::Error {
             union(&mut errors, &report.gate.reasons);
         }
-        union(&mut merged.warnings, &report.warnings);
+        let warnings = match stopped {
+            Some(_) => &report.warnings[..partial.warnings_before_head.min(report.warnings.len())],
+            None => &report.warnings[..],
+        };
+        union(&mut merged.warnings, warnings);
+        canaries += partial.canaries;
+        unloaded.extend(partial.unloaded.iter().cloned());
         union(&mut merged.not_analyzed, &report.not_analyzed);
         union(&mut merged.findings, &report.findings);
         union(&mut merged.crap, &report.crap);
@@ -68,16 +78,44 @@ pub fn merge(partials: Vec<Report>) -> anyhow::Result<Report> {
     merged.crap.sort_by(|a, b| a.file.cmp(&b.file));
     merged.tests.sort_by(|a, b| a.file.cmp(&b.file));
     merged.mutants = budget_order(merged.mutants, |m| (m.file.clone(), m.line));
+    unloaded.sort();
 
-    if errors.is_empty() {
-        let touches_source = parts.iter().any(|p| p.touches_source);
-        gate::evaluate(&mut merged, &parts[0].gate, touches_source);
-    } else {
-        merged.gate = Gate {
-            status: GateStatus::Error,
-            exit_code: exit::ERROR,
-            reasons: errors,
-        };
+    match stopped {
+        // Head runs before prove and mutate, so a full check has only head results.
+        Some(Stop::Head) => {
+            for test in &mut merged.tests {
+                test.verdict = None;
+                if test.head != HeadStatus::Red {
+                    test.exception_type = None;
+                    test.message = None;
+                }
+            }
+            merged.mutants.clear();
+            merged.crap.clear();
+            merged.gate = gate::head_not_green(&merged.tests)
+                .expect("a partial stopped at head has a red test");
+        }
+        Some(Stop::Mutate) => {
+            merged.mutants.clear();
+            merged.crap.clear();
+            merged.gate = Gate {
+                status: GateStatus::Error,
+                exit_code: exit::ERROR,
+                reasons: errors,
+            };
+        }
+        None => {
+            if !merged.tiers.contains(&Tier::Prove) {
+                merged.tests.clear();
+            }
+            match gate::canaries_unloaded(canaries, &unloaded) {
+                Some(error) => merged.gate = error,
+                None => {
+                    let touches_source = parts.iter().any(|p| p.touches_source);
+                    gate::evaluate(&mut merged, &parts[0].gate, touches_source);
+                }
+            }
+        }
     }
     Ok(merged)
 }

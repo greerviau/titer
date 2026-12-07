@@ -318,6 +318,12 @@
       "additionalProperties": false,
       "description": "What a partial report covers, and what the merge needs to decide the gate.",
       "properties": {
+        "canaries": {
+          "description": "Modules whose canary ran.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "gate": {
           "$ref": "#/$defs/GateConfig",
           "description": "The `[gate]` rules from titer.toml."
@@ -329,17 +335,58 @@
           },
           "type": "array"
         },
+        "stopped": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the check stopped with an error. A full check stops every runner there."
+        },
         "touches_source": {
           "description": "The covered runners' changes touch supported source lines.",
           "type": "boolean"
+        },
+        "unloaded": {
+          "description": "Modules whose canary survived: the selected tests never load them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "warnings_before_head": {
+          "description": "How many of `warnings` came before the head run; a check that stops keeps only these.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
         "runners",
         "touches_source",
-        "gate"
+        "gate",
+        "warnings_before_head",
+        "canaries",
+        "unloaded"
       ],
       "type": "object"
+    },
+    "Stop": {
+      "oneOf": [
+        {
+          "const": "head",
+          "description": "A changed test fails on head.",
+          "type": "string"
+        },
+        {
+          "const": "mutate",
+          "description": "Mutation could not run.",
+          "type": "string"
+        }
+      ]
     },
     "TestResult": {
       "additionalProperties": false,
@@ -566,7 +613,7 @@
           "type": "null"
         }
       ],
-      "description": "Present on a partial report from `titer check --runner`. Its gate reports only\nerrors; `titer merge` decides the gate."
+      "description": "Present on a partial report from `titer check --runner`. Its gate reports only\nerrors; `titer merge` decides the gate. Its `tests` hold head results when prove did\nnot run."
     },
     "schema_version": {
       "type": "string"

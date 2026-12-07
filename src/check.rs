@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use crate::deadline::Deadline;
 use crate::detect::{self, Detection};
+use crate::gate;
 use crate::merge;
 use crate::mutate;
 use crate::process;
 use crate::prove::{self, HeadRun};
-use crate::report::{Gate, Partial, Report, Tier};
+use crate::report::{Gate, Partial, Report, Stop, Tier};
 use crate::runner::Runner;
 use crate::scan;
 use crate::session::Session;
@@ -123,6 +124,10 @@ fn run_partial(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
             .collect(),
         touches_source: !ctx.detection.sources.is_empty(),
         gate: ctx.session.config.gate.clone(),
+        stopped: None,
+        warnings_before_head: 0,
+        canaries: 0,
+        unloaded: Vec::new(),
     });
     // The warnings are about how tests are selected, which only prove and mutate do.
     if ctx.wants(Tier::Prove) || ctx.wants(Tier::Mutate) {
@@ -140,6 +145,20 @@ fn run_partial(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     report
         .warnings
         .extend(crate::init::stamp_warning(ctx.session.git.root()));
+    let agent = match &ctx.options.mutants {
+        Some(path) if ctx.wants(Tier::Mutate) => mutate::agent::load(&ctx, path)?,
+        _ => mutate::agent::Loaded {
+            mutants: Vec::new(),
+            warnings: Vec::new(),
+        },
+    };
+    report.warnings.extend(agent.warnings);
+    let before_head = report.warnings.len();
+    report
+        .partial
+        .as_mut()
+        .expect("set above")
+        .warnings_before_head = before_head;
 
     if ctx.wants(Tier::Scan) {
         let tier_started = Instant::now();
@@ -148,6 +167,7 @@ fn run_partial(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     }
     if ctx.wants(Tier::Prove) || ctx.wants(Tier::Mutate) {
         let Some((heads, head)) = head_tier(&ctx, &mut report)? else {
+            stop(&mut report, Stop::Head);
             report.timing.total_ms = elapsed_ms(started);
             return Ok(report);
         };
@@ -172,21 +192,19 @@ fn run_partial(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
         }
         if ctx.wants(Tier::Mutate) {
             let tier_started = Instant::now();
-            let agent = match &ctx.options.mutants {
-                Some(path) => mutate::agent::load(&ctx, path)?,
-                None => mutate::agent::Loaded {
-                    mutants: Vec::new(),
-                    warnings: Vec::new(),
-                },
-            };
-            report.warnings.extend(agent.warnings);
             match mutate::run(&ctx, &heads, head, agent.mutants) {
                 Ok(mutation) => {
                     report.mutants = mutation.mutants;
                     report.warnings.extend(mutation.warnings);
                     report.timing.workers = Some(mutation.workers);
+                    let partial = report.partial.as_mut().expect("set above");
+                    partial.canaries = mutation.canaries;
+                    partial.unloaded = mutation.unloaded;
                 }
-                Err(e) => report.gate = Gate::error(format!("{e:#}")),
+                Err(e) => {
+                    report.gate = Gate::error(format!("{e:#}"));
+                    stop(&mut report, Stop::Mutate);
+                }
             }
             report.timing.mutate_ms = Some(elapsed_ms(tier_started));
         }
@@ -206,8 +224,12 @@ fn run_partial(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     Ok(report)
 }
 
-/// Runs the changed tests on head. Returns None, with the gate set to error, when a changed
-/// test fails on head.
+fn stop(report: &mut Report, at: Stop) {
+    report.partial.as_mut().expect("set above").stopped = Some(at);
+}
+
+/// Runs the changed tests on head and reports their head results, which prove replaces
+/// with verdicts. Returns None, with the gate set to error, when a changed test fails on head.
 fn head_tier(
     ctx: &Context,
     report: &mut Report,
@@ -227,13 +249,6 @@ fn head_tier(
         &head,
         head_timeout,
     )?;
-    let red: Vec<String> = heads
-        .iter()
-        .flat_map(|h| h.red().into_iter().map(|c| c.id.clone()))
-        .collect();
-    if red.is_empty() {
-        return Ok(Some((heads, head)));
-    }
     report.tests = heads
         .iter()
         .flat_map(|h| {
@@ -258,12 +273,13 @@ fn head_tier(
             })
         })
         .collect();
-    report.gate = Gate::error(format!(
-        "head is not green: {} changed test(s) fail on head: {}",
-        red.len(),
-        red.join(", ")
-    ));
-    Ok(None)
+    match gate::head_not_green(&report.tests) {
+        Some(gate) => {
+            report.gate = gate;
+            Ok(None)
+        }
+        None => Ok(Some((heads, head))),
+    }
 }
 
 /// Scores changed functions from `--coverage`, or from the configured coverage command run

@@ -62,7 +62,11 @@ titer merge [OPTIONS] FILE...
 
 `merge` combines partial reports into one report and its gate. Run `titer check --runner NAME --json` once per runner, for example in one CI job each, save each report, and pass them all to `merge`. When the reports cover every runner, the merged report and gate are the ones a full `titer check` gives, apart from timing. Its `timing` adds up the partials' durations.
 
-A partial report's gate only reports errors, such as a changed test that fails on head, so `check --runner` exits 0 or 2. Its `partial` field names the runners it covers, whether their changes touch source, and the `[gate]` rules. `merge` evaluates the gate once, on the merged report. When any partial's gate is an error, the merged gate is an error with those reasons.
+A partial report's gate only reports errors, such as a changed test that fails on head, so `check --runner` exits 0 or 2. Its `partial` field holds what `merge` needs to decide the gate: the runners it covers, whether their changes touch source, the `[gate]` rules, where the check stopped with an error, and its canaries. `merge` evaluates the gate once, on the merged report, the way a full check does:
+
+- When a changed test fails on head in any partial, the merged report keeps only head results, with no verdicts, mutants, or CRAP scores, and its gate is an error.
+- When mutation could not run in any partial, the merged report has no mutants or CRAP scores, and its gate is an error with those reasons.
+- When the canary survived in every mutated module of every partial, the gate is an error. A runner whose tests never load its own modules is not an error when another runner's tests load theirs.
 
 `merge` exits 2 without merging when a file is not a partial report, or when the reports differ in base sha, head tree, tiers, or `[gate]` rules, or cover a runner twice.
 
@@ -102,7 +106,7 @@ It takes the output options of `check`: `--json`, `--markdown`, `--link-base`, `
 | `warnings` | Problems that did not stop the check. |
 | `not_analyzed` | Changed files titer does not analyze. |
 | `timing` | How long each tier and the whole check took, and the number of mutation workers. |
-| `partial` | On a report from `check --runner`: the runners it covers, whether their changes touch source, and the `[gate]` rules. `null` otherwise. |
+| `partial` | On a report from `check --runner`: what `titer merge` needs to decide the gate. `null` otherwise. |
 
 ## Environment variables
 
