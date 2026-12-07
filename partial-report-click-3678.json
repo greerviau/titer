@@ -1,0 +1,286 @@
+{
+  "schema_version": "2",
+  "titer_version": "0.2.0",
+  "base_ref": "b67832c^1",
+  "base_sha": "8c1a0a7abbc1c36f70d1f65f3604acc46c5ce6ab",
+  "head_tree": "11cef2e55b73d60a3c3df7b2b1eb46c8a7c6178f",
+  "gate": {
+    "status": "pass",
+    "exit_code": 0,
+    "reasons": [
+      "a partial report: titer merge combines it with the other runners' reports and decides the gate"
+    ]
+  },
+  "tiers": [
+    "scan",
+    "prove",
+    "mutate",
+    "crap"
+  ],
+  "warnings": [],
+  "not_analyzed": [
+    "CHANGES.md",
+    "docs/documentation.md"
+  ],
+  "findings": [],
+  "tests": [
+    {
+      "id": "tests/test_basic.py::test_param_named_help",
+      "runner": "pytest",
+      "file": "tests/test_basic.py",
+      "line": 46,
+      "name": "test_param_named_help",
+      "head": "green",
+      "verdict": "assertion",
+      "exception_type": "AssertionError",
+      "message": "AssertionError: assert 'help' == '_click_default_help'\n\n- _click_default_help\n+ help"
+    },
+    {
+      "id": "tests/test_basic.py::test_param_squatting_help_option_name",
+      "runner": "pytest",
+      "file": "tests/test_basic.py",
+      "line": 73,
+      "name": "test_param_squatting_help_option_name",
+      "head": "green",
+      "verdict": "assertion",
+      "exception_type": "Failed",
+      "message": "Failed: DID NOT WARN. No warnings of type (<class 'UserWarning'>,) were emitted.\nEmitted warnings: []."
+    },
+    {
+      "id": "tests/test_basic.py::test_option_reusing_help_flag",
+      "runner": "pytest",
+      "file": "tests/test_basic.py",
+      "line": 90,
+      "name": "test_option_reusing_help_flag",
+      "head": "green",
+      "verdict": "passes_on_base",
+      "exception_type": null,
+      "message": null
+    },
+    {
+      "id": "tests/test_info_dict.py::test_command",
+      "runner": "pytest",
+      "file": "tests/test_info_dict.py",
+      "line": 253,
+      "name": "test_command",
+      "head": "green",
+      "verdict": "assertion",
+      "exception_type": "AssertionError",
+      "message": "AssertionError: assert {'name': 'hel...g': None, ...} == {'name': 'hel...g': None, ...}\n\nOmitting 6 identical items, use -vv to show\nDiffering items:\n{'params': [{'name': 'number', 'param_type_name': 'option', 'opts': ['-c', '--count'], 'secondary_opts': [], ...}, {'name': 'help', 'param_type_name': 'option', 'opts': ['--help'], 'secondary_opts': [], ...}]} != {'params': [{'name': 'number', 'param_type_name': 'option', 'opts': ['-c', '--count'], 'secondary_opts': [], ...}, {'name': '_click_default_help', 'param_type_name': 'option', 'opts': ['--help'], 'secondary_opts': [], ...}]}\nUse -v to get more diff"
+    },
+    {
+      "id": "tests/test_info_dict.py::test_context",
+      "runner": "pytest",
+      "file": "tests/test_info_dict.py",
+      "line": 259,
+      "name": "test_context",
+      "head": "green",
+      "verdict": "assertion",
+      "exception_type": "AssertionError",
+      "message": "AssertionError: assert {'command': {...s': True, ...} == {'command': {...s': True, ...}\n\nOmitting 5 identical items, use -vv to show\nDiffering items:\n{'command': {'name': 'hello', 'params': [{'name': 'number', 'param_type_name': 'option', 'opts': ['-c', '--count'], 's...elp', 'param_type_name': 'option', 'opts': ['--help'], 'secondary_opts': [], ...}], 'help': None, 'epilog': None, ...}} != {'command': {'name': 'hello', 'params': [{'name': 'number', 'param_type_name': 'option', 'opts': ['-c', '--count'], 's...elp', 'param_type_name': 'option', 'opts': ['--help'], 'secondary_opts': [], ...}], 'help': None, 'epilog': None, ...}}\nUse -v to get more diff"
+    },
+    {
+      "id": "tests/test_options.py::test_argument_sharing_param_name_warning",
+      "runner": "pytest",
+      "file": "tests/test_options.py",
+      "line": 3327,
+      "name": "test_argument_sharing_param_name_warning",
+      "head": "green",
+      "verdict": "assertion",
+      "exception_type": "Failed",
+      "message": "Failed: DID NOT WARN. No warnings of type (<class 'UserWarning'>,) were emitted.\nEmitted warnings: []."
+    },
+    {
+      "id": "tests/test_options.py::test_options_sharing_name_no_warning",
+      "runner": "pytest",
+      "file": "tests/test_options.py",
+      "line": 3346,
+      "name": "test_options_sharing_name_no_warning",
+      "head": "green",
+      "verdict": "passes_on_base",
+      "exception_type": null,
+      "message": null
+    }
+  ],
+  "mutants": [
+    {
+      "id": "src/click/core.py:1131:72:swap_comparison",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1131,
+      "end_line": 1131,
+      "operator": "swap_comparison",
+      "source": "generated",
+      "original": ">",
+      "replacement": ">=",
+      "outcome": "killed",
+      "killed_by": "tests/test_basic.py::test_param_named_help",
+      "duration_ms": 1388,
+      "unchanged_from_base": false
+    },
+    {
+      "id": "src/click/core.py:1135:68:swap_comparison",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1135,
+      "end_line": 1135,
+      "operator": "swap_comparison",
+      "source": "generated",
+      "original": "==",
+      "replacement": "!=",
+      "outcome": "killed",
+      "killed_by": "tests/test_basic.py::test_param_squatting_help_option_name",
+      "duration_ms": 1388,
+      "unchanged_from_base": false
+    },
+    {
+      "id": "src/click/core.py:1137:20:negate_if",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1137,
+      "end_line": 1137,
+      "operator": "negate_if",
+      "source": "generated",
+      "original": "help_option in sharers",
+      "replacement": "not (help_option in sharers)",
+      "outcome": "killed",
+      "killed_by": "tests/test_basic.py::test_param_squatting_help_option_name",
+      "duration_ms": 1388,
+      "unchanged_from_base": false
+    },
+    {
+      "id": "src/click/core.py:1144:36:increment_int",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1144,
+      "end_line": 1144,
+      "operator": "increment_int",
+      "source": "generated",
+      "original": "3",
+      "replacement": "4",
+      "outcome": "survived",
+      "killed_by": null,
+      "duration_ms": 1388,
+      "unchanged_from_base": false
+    },
+    {
+      "id": "src/click/core.py:1146:22:negate_if",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1146,
+      "end_line": 1146,
+      "operator": "negate_if",
+      "source": "generated",
+      "original": "any(isinstance(param, Argument) for param in sharers)",
+      "replacement": "not (any(isinstance(param, Argument) for param in sharers))",
+      "outcome": "killed",
+      "killed_by": "tests/test_options.py::test_argument_sharing_param_name_warning",
+      "duration_ms": 1514,
+      "unchanged_from_base": false
+    },
+    {
+      "id": "src/click/core.py:1154:36:increment_int",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1154,
+      "end_line": 1154,
+      "operator": "increment_int",
+      "source": "generated",
+      "original": "3",
+      "replacement": "4",
+      "outcome": "survived",
+      "killed_by": null,
+      "duration_ms": 1438,
+      "unchanged_from_base": false
+    },
+    {
+      "id": "src/click/core.py:1215:13:remove_call",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1215,
+      "end_line": 1215,
+      "operator": "remove_call",
+      "source": "generated",
+      "original": "help_option(*help_option_names, _HELP_OPTION_STORAGE_NAME)(self)",
+      "replacement": "pass",
+      "outcome": "killed",
+      "killed_by": "tests/test_basic.py::test_param_named_help",
+      "duration_ms": 1563,
+      "unchanged_from_base": false
+    },
+    {
+      "id": "src/click/core.py:1131:74:increment_int",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1131,
+      "end_line": 1131,
+      "operator": "increment_int",
+      "source": "generated",
+      "original": "1",
+      "replacement": "2",
+      "outcome": "killed",
+      "killed_by": "tests/test_basic.py::test_param_squatting_help_option_name",
+      "duration_ms": 1537,
+      "unchanged_from_base": false
+    },
+    {
+      "id": "src/click/core.py:1137:32:swap_comparison",
+      "runner": "pytest",
+      "file": "src/click/core.py",
+      "line": 1137,
+      "end_line": 1137,
+      "operator": "swap_comparison",
+      "source": "generated",
+      "original": "in",
+      "replacement": "not in",
+      "outcome": "killed",
+      "killed_by": "tests/test_basic.py::test_param_squatting_help_option_name",
+      "duration_ms": 1313,
+      "unchanged_from_base": false
+    }
+  ],
+  "crap": [
+    {
+      "file": "src/click/core.py",
+      "function": "Command.get_params",
+      "line": 1103,
+      "complexity": 17,
+      "coverage": null,
+      "score": null,
+      "flagged": false
+    },
+    {
+      "file": "src/click/core.py",
+      "function": "Command.get_help_option",
+      "line": 1186,
+      "complexity": 4,
+      "coverage": null,
+      "score": null,
+      "flagged": false
+    }
+  ],
+  "timing": {
+    "total_ms": 16684,
+    "scan_ms": 614,
+    "prove_ms": 1628,
+    "mutate_ms": 13020,
+    "crap_ms": 138,
+    "workers": 4
+  },
+  "partial": {
+    "runners": [
+      "pytest"
+    ],
+    "touches_source": true,
+    "gate": {
+      "fail_on_survivors": false,
+      "fail_on_passes_on_base": false,
+      "fail_on_scan": false,
+      "fail_on_crap": false
+    },
+    "stopped": null,
+    "warnings_before_head": 0,
+    "canaries": 1,
+    "unloaded": []
+  }
+}

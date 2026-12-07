@@ -1,0 +1,10 @@
+{"pr": "click#3678", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "click#3208", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "click#3299", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "click#3021", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "click#2935", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "ufo#335", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "ufo#313", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "ufo#284", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "ufo#286", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
+{"pr": "ufo#242", "full_exit": 0, "partial_exit": 0, "merge_exit": 0, "full_gate": "pass", "merged_gate": "pass", "same_report": true}
