@@ -239,7 +239,7 @@
         },
         {
           "const": "not_executed",
-          "description": "A survivor whose line no green selected test runs (the sentinel survived).",
+          "description": "A mutant whose line no green selected test runs (a sentinel on the line survived).",
           "type": "string"
         },
         {

@@ -239,7 +239,7 @@ pub enum MutantOutcome {
     Killed,
     /// The selected tests passed and the line runs under them.
     Survived,
-    /// A survivor whose line no green selected test runs (the sentinel survived).
+    /// A mutant whose line no green selected test runs (a sentinel on the line survived).
     NotExecuted,
     /// A survivor that other tests in the changed test files kill.
     CaughtByOther,

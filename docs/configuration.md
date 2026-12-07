@@ -96,7 +96,7 @@ By default the gate fails only on an unproven change. Each key below adds a fail
 
 | Key | Default | Meaning |
 |---|---|---|
-| `budget` | `"120s"` | The deadline for mutation, counted from the start of the check. titer stops every canary, mutant, and survivor follow-up run at the deadline, and mutants they leave unfinished are `not_run`. The head and base test runs keep their own timeouts, so a check can run longer. A budget above 300 s also raises those timeouts. `--budget` overrides it. |
+| `budget` | `"120s"` | The deadline for mutation, counted from the start of the check. titer stops every canary, coverage, sentinel, mutant, and survivor follow-up run at the deadline, and mutants they leave unfinished are `not_run`. The head and base test runs keep their own timeouts, so a check can run longer. A budget above 300 s also raises those timeouts. `--budget` overrides it. |
 | `exclude_operators` | `[]` | Mutation operators to skip, for example `["remove_call"]`. |
 | `exclude_globs` | `[]` | Repo-relative source files that titer never mutates. `init` adds known tools' configs in each runner's dir, such as `vite.config.*` and `.eslintrc.*` for vitest and `setup.py` for Python. |
 | `exclude_calls` | `[]` | Callee names whose calls titer never removes, in addition to logging calls. |
@@ -110,3 +110,5 @@ By default the gate fails only on an unproven change. Each key below adds a fail
 | `threshold` | `30` | The CRAP score above which titer flags a function. |
 
 `--coverage FILE` on the command line takes a coverage file directly instead.
+
+These settings feed only the CRAP score. The mutate tier collects its own coverage of the changed tests when coverage.py 7.13 or later, or a vitest coverage provider, is installed, and needs no setting. See [how it works](how-it-works.md#mutate).

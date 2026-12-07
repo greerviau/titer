@@ -756,6 +756,81 @@ pub fn sentinel(lang: Lang, source: &str, line: u32) -> Option<String> {
     (had_errors || parses).then_some(out)
 }
 
+/// Sentinels for several lines in one text, so one run that stays green shows that no
+/// selected test executes any of them. Returns the text and the lines that got a sentinel:
+/// a line that gets none alone, or whose sentinel overlaps another line's, is left out.
+/// None when no line gets one or the result does not parse.
+pub fn sentinels(lang: Lang, source: &str, lines: &[u32]) -> Option<(String, Vec<u32>)> {
+    // (start, end, replacement, lines) in `source`.
+    let mut edits: Vec<(usize, usize, String, Vec<u32>)> = Vec::new();
+    for &line in lines {
+        let Some(out) = sentinel(lang, source, line) else {
+            continue;
+        };
+        let (range, replacement) = edit(source, &out);
+        match edits
+            .iter_mut()
+            .find(|e| (e.0, e.1) == (range.start, range.end) && e.2 == replacement)
+        {
+            // Lines in one statement share its sentinel.
+            Some(e) => e.3.push(line),
+            None => edits.push((range.start, range.end, replacement.to_string(), vec![line])),
+        }
+    }
+    edits.sort_by_key(|e| (e.0, e.1));
+    let mut kept: Vec<(usize, usize, String, Vec<u32>)> = Vec::new();
+    for e in edits {
+        if kept.last().is_none_or(|k| k.1 <= e.0) {
+            kept.push(e);
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let mut out = source.to_string();
+    for (start, end, replacement, _) in kept.iter().rev() {
+        out.replace_range(*start..*end, replacement);
+    }
+    let had_errors = lang.parse(source).is_none_or(|t| t.root_node().has_error());
+    let parses = lang.parse(&out).is_some_and(|t| !t.root_node().has_error());
+    if !(had_errors || parses) {
+        return None;
+    }
+    let mut probed: Vec<u32> = kept.into_iter().flat_map(|e| e.3).collect();
+    probed.sort();
+    Some((out, probed))
+}
+
+/// The one contiguous edit that turns `before` into `after`: the byte range it replaces in
+/// `before` and its replacement.
+pub fn edit<'a>(before: &str, after: &'a str) -> (std::ops::Range<usize>, &'a str) {
+    let max = before.len().min(after.len());
+    let mut prefix = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !before.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let mut suffix = before
+        .bytes()
+        .rev()
+        .zip(after.bytes().rev())
+        .take(max - prefix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !before.is_char_boundary(before.len() - suffix)
+        || !after.is_char_boundary(after.len() - suffix)
+    {
+        suffix -= 1;
+    }
+    (
+        prefix..before.len() - suffix,
+        &after[prefix..after.len() - suffix],
+    )
+}
+
 /// A sentinel inside the condition of an `elif` or `else if` that `row` is part of. No
 /// statement can go between the branches, and a sentinel before the whole `if` also runs for
 /// tests that take an earlier branch and never evaluate this condition. The probe raises
@@ -1113,6 +1188,31 @@ def g():
                 .unwrap()
                 .contains("  throw new Error(\"titer sentinel\");\n  return")
         );
+    }
+
+    #[test]
+    fn one_text_holds_the_sentinels_of_several_lines() {
+        let py = "def f(x):\n    if x > 1:\n        return 2\n    elif x < 0:\n        return 3\n    y = (x +\n         1)\n    return y\n";
+        let (out, probed) = sentinels(Lang::Python, py, &[3, 4, 7, 8]).unwrap();
+        assert_eq!(
+            out,
+            "def f(x):\n    if x > 1:\n        raise SystemExit(\"titer sentinel\")\n        return 2\n    elif (_ for _ in ()).throw(SystemExit(\"titer sentinel\")) or (x < 0):\n        return 3\n    raise SystemExit(\"titer sentinel\")\n    y = (x +\n         1)\n    raise SystemExit(\"titer sentinel\")\n    return y\n"
+        );
+        assert_eq!(probed, vec![3, 4, 7, 8]);
+        // A line that gets no sentinel alone is left out.
+        let ts = "function f(x: number) {\n  if (x > 1) return 2; else if (x < 0) return 0;\n  return x;\n}\n";
+        let (out, probed) = sentinels(Lang::TypeScript, ts, &[2, 3]).unwrap();
+        assert_eq!(probed, vec![3]);
+        assert_eq!(out, sentinel(Lang::TypeScript, ts, 3).unwrap());
+        assert_eq!(sentinels(Lang::TypeScript, ts, &[2]), None);
+    }
+
+    #[test]
+    fn edits_are_the_changed_span() {
+        assert_eq!(edit("a > b", "a >= b"), (3..3, "="));
+        assert_eq!(edit("x = 1\n", "x = 2\n"), (4..5, "2"));
+        assert_eq!(edit("\u{e9}a", "\u{e8}a"), (0..2, "\u{e8}"));
+        assert_eq!(edit("aa", "aaa"), (2..2, "a"));
     }
 
     #[test]

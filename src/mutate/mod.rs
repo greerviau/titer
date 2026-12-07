@@ -1,5 +1,6 @@
 //! The mutate tier: mutate changed source lines and run the selected tests against each
-//! mutant, one process per mutant, in parallel worktrees.
+//! mutant, one process per mutant, in parallel worktrees. A mutant on a line that coverage
+//! and a sentinel show no changed test runs gets no process.
 
 pub mod agent;
 pub mod operators;
@@ -12,6 +13,7 @@ use std::time::Duration;
 use anyhow::bail;
 
 use crate::check::Context;
+use crate::coverage::{Collected, Executed};
 use crate::deadline::Deadline;
 use crate::detect::{self, glob_set};
 use crate::diff::FileChange;
@@ -641,7 +643,8 @@ pub fn canaries(
     })
 }
 
-/// The mutate tier: plans, canaries, then mutants in budget order until the deadline.
+/// The mutate tier: plans, canaries, lines no changed test runs, then mutants in budget
+/// order until the deadline.
 pub fn run(
     ctx: &Context,
     heads: &[HeadRun],
@@ -686,7 +689,25 @@ pub fn run(
             modules.push((job.runner, job.file.clone(), job.original.clone()));
         }
     }
-    let canaries = canaries(ctx, &worktrees, &plans, &modules)?;
+    let deadline = ctx.deadline();
+    // The coverage run takes a worktree of its own, so it overlaps the canaries, which rarely
+    // need every worker.
+    let (canaries, (executed, coverage_warnings)) = match worktrees.split_last() {
+        Some((spare, rest)) if !rest.is_empty() => std::thread::scope(|scope| {
+            let coverage = scope.spawn(|| coverage(ctx, spare, &plans, deadline));
+            let canaries = canaries(ctx, rest, &plans, &modules);
+            let coverage = coverage
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            (canaries, coverage)
+        }),
+        _ => {
+            let canaries = canaries(ctx, &worktrees, &plans, &modules)?;
+            (Ok(canaries), coverage(ctx, &worktrees[0], &plans, deadline))
+        }
+    };
+    let canaries = canaries?;
+    warnings.extend(coverage_warnings);
     let unloaded = canaries.unloaded;
     if !unloaded.is_empty() {
         warnings.push(format!(
@@ -696,11 +717,15 @@ pub fn run(
     }
 
     // Mutants of a module whose canary did not run keep their not-run outcome.
-    let (to_run, skipped): (Vec<usize>, Vec<usize>) = (0..pairs.len())
+    let (mut to_run, mut skipped): (Vec<usize>, Vec<usize>) = (0..pairs.len())
         .filter(|i| !canaries.not_run.contains(&pairs[*i].1.file))
         .partition(|i| !unloaded.contains(&pairs[*i].1.file));
+    let unreached = unreached(
+        ctx, &worktrees, &plans, &pairs, &to_run, &executed, deadline,
+    );
+    to_run.retain(|i| !unreached.not_executed.contains(i) && !unreached.not_run.contains(i));
+    skipped.extend(unreached.not_executed);
     let jobs: Vec<Job> = to_run.iter().map(|i| pairs[*i].1.clone()).collect();
-    let deadline = ctx.deadline();
     let results = run_jobs(ctx, &worktrees, &plans, &jobs, deadline);
     let mut mutants: Vec<Mutant> = pairs.iter().map(|(m, _)| m.clone()).collect();
     for (i, result) in to_run.iter().zip(results) {
@@ -734,6 +759,120 @@ pub fn run(
         workers,
         warnings,
     })
+}
+
+/// Mutants that need no run of their own, as indexes into `pairs`.
+#[derive(Debug, Default)]
+struct Unreached {
+    /// Coverage and the file's sentinel run both show that no changed test runs the line.
+    not_executed: Vec<usize>,
+    /// The deadline left no time for the file's sentinel run.
+    not_run: Vec<usize>,
+}
+
+/// Coverage of each runner's head-green changed tests, collected in `worktree`, and the
+/// warnings for runners whose coverage cannot be used.
+fn coverage(
+    ctx: &Context,
+    worktree: &Worktree,
+    plans: &BTreeMap<usize, RunnerPlan>,
+    deadline: Deadline,
+) -> (BTreeMap<usize, Executed>, Vec<String>) {
+    let mut executed = BTreeMap::new();
+    let mut warnings = Vec::new();
+    for (runner, plan) in plans {
+        let Plan::Tests(cases) = &plan.plan else {
+            continue;
+        };
+        if !deadline.fits(plan.head_duration) {
+            continue;
+        }
+        let r = &ctx.runners[*runner];
+        match crate::coverage::collect(
+            r,
+            &worktree.path,
+            &ctx.session.run_dir.join(&format!("coverage-{runner}")),
+            cases,
+            plan.timeout(),
+            deadline,
+        ) {
+            Collected::Ready(e) => {
+                executed.insert(*runner, e);
+            }
+            Collected::Missing => {}
+            Collected::Failed(e) => warnings.push(format!(
+                "cannot use the coverage of runner {:?}'s changed tests, so every mutant runs: {e}",
+                r.name()
+            )),
+        }
+    }
+    (executed, warnings)
+}
+
+/// Finds the generated mutants in `candidates` on lines that no head-green changed test
+/// executes. Coverage of the changed tests names the lines, and then one run per file, with
+/// a sentinel on each of its named lines, must stay green. That run catches what coverage
+/// misses, such as source text run through `exec`. A mutant on a line that the data does not
+/// measure, or that gets no sentinel, runs as usual.
+fn unreached(
+    ctx: &Context,
+    workers: &[Worktree],
+    plans: &BTreeMap<usize, RunnerPlan>,
+    pairs: &[(Mutant, Job)],
+    candidates: &[usize],
+    executed: &BTreeMap<usize, Executed>,
+    deadline: Deadline,
+) -> Unreached {
+    let mut unreached = Unreached::default();
+    // Lines that coverage shows no changed test runs, per file, with their mutants.
+    let mut lines: BTreeMap<(usize, String), BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
+    for &i in candidates {
+        let (m, job) = &pairs[i];
+        let Some(e) = executed.get(&job.runner) else {
+            continue;
+        };
+        // An agent edit can change code beyond its lines, and a sentinel probes one line.
+        if m.source != MutantSource::Generated || m.end_line != m.line {
+            continue;
+        }
+        let offset = operators::edit(&job.original, &job.mutated).0.start;
+        if e.never_ran(&m.file, &job.original, offset, m.line, m.end_line) {
+            lines
+                .entry((job.runner, m.file.clone()))
+                .or_default()
+                .entry(m.line)
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut jobs = Vec::new();
+    let mut probed: Vec<Vec<usize>> = Vec::new();
+    for ((runner, file), by_line) in &lines {
+        let original = &pairs[by_line.values().next().expect("a line has a mutant")[0]]
+            .1
+            .original;
+        let Some(lang) = Lang::of(file) else { continue };
+        let wanted: Vec<u32> = by_line.keys().copied().collect();
+        let Some((mutated, got)) = operators::sentinels(lang, original, &wanted) else {
+            continue;
+        };
+        jobs.push(Job {
+            runner: *runner,
+            file: file.clone(),
+            original: original.clone(),
+            mutated,
+        });
+        probed.push(got.iter().flat_map(|l| by_line[l].clone()).collect());
+    }
+    let results = run_jobs(ctx, workers, plans, &jobs, deadline);
+    for (result, mutants) in results.iter().zip(probed) {
+        match result.outcome {
+            MutantOutcome::Survived => unreached.not_executed.extend(mutants),
+            MutantOutcome::NotRun => unreached.not_run.extend(mutants),
+            _ => {}
+        }
+    }
+    unreached
 }
 
 /// Survivor follow-up. First the sentinel: a raise before the statement that encloses each

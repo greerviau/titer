@@ -75,6 +75,14 @@ The head-green changed tests run against each mutant in parallel workers. If the
 
 Before any mutant, a canary raises at the top of a changed module. Just before it raises, it writes a marker file. The canary must be killed, or leave its marker: a test that imports the module inside `try` and falls back on failure swallows the raise, but the marker shows the module loaded. A canary that survives without a marker shows that the selected tests never load that module, so its mutants are `not_executed`. When that holds for every module, the worktree is not loading the code titer mutates, for example because of an editable install, and the check exits 2. Code that runs outside Node, such as vitest browser mode, cannot write the marker. A Rust module runs no code when it loads, so its canary is a `compile_error!` instead, and a build that fails counts as killed.
 
+Next, titer records which lines the head-green changed tests execute, by running them once more with the runner's coverage tool and the repo's own command:
+
+- pytest and unittest: when coverage.py 7.13 or later is installed in the environment of the interpreter that the runner's command names (or, for `uv run`, its `.venv`), the run sets `COVERAGE_PROCESS_START`, so coverage.py starts in the test process and in every Python process it starts.
+- vitest: when `@vitest/coverage-v8` or `@vitest/coverage-istanbul` is installed, the run adds `--coverage.enabled`.
+- cargo: no coverage.
+
+A generated mutant on one line that the data shows no changed test executes gets no run of its own. Instead, each file with such lines gets one run with a sentinel (see below) on every one of those lines. If every changed test still passes, those mutants are `not_executed`. If a sentinel fires, the file's mutants run as usual, so coverage never hides a kill. Coverage misses code that runs under another file name, such as source text passed to `exec` or `eval`, and code in a process the tool does not start in, such as a Python with no coverage.py, a non-Node process under vitest, or vitest browser mode. The sentinel run catches these whenever they read the worktree's file. A line the data does not measure, such as the continuation of a multi-line statement, a mutant that spans lines, an agent mutant, and a line that gets no sentinel all run as usual. Without a coverage tool, the check runs every mutant. If a changed test does not pass under coverage, or the tool writes no data, titer warns and runs every mutant. The coverage run and the sentinel runs count against the budget.
+
 A mutant whose code also appears in the base lines its hunk replaces gets `unchanged_from_base: true`. The change may only have moved or reformatted that code.
 
 Each survivor gets two follow-up runs:
@@ -84,7 +92,7 @@ Each survivor gets two follow-up runs:
 
 Mutant outcomes are `killed`, `timed_out`, `survived`, `not_executed`, `caught_by_other`, `not_run` (the budget ran out first), and `no_result`.
 
-The budget is a hard deadline for mutation. titer starts a canary, mutant, or follow-up run only when the head run's duration still fits before the deadline, and kills the process group of any run still going at the deadline. A mutant whose run the deadline stops is `not_run`, never killed, timed out, or survived. So is a mutant whose canary the deadline stops, and a survivor whose follow-up runs it stops. A mutant that reaches its own timeout first is `timed_out`. A mutant's own timeout, 3x the head run plus 10 s, covers every attempt of its run: a runner that retries without a missing test does not restart it.
+The budget is a hard deadline for mutation. titer starts a canary, coverage, sentinel, mutant, or follow-up run only when the head run's duration still fits before the deadline, and kills the process group of any run still going at the deadline. A mutant whose run the deadline stops is `not_run`, never killed, timed out, or survived. So is a mutant whose canary or file's sentinel run the deadline stops, and a survivor whose follow-up runs it stops. A mutant that reaches its own timeout first is `timed_out`. A mutant's own timeout, 3x the head run plus 10 s, covers every attempt of its run: a runner that retries without a missing test does not restart it.
 
 A mutant survives only when every selected test ran and passed. A mutant that leaves any selected target unbuildable or unlistable, or a selected test missing, gets `no_result`, unless a selected test fails. A compile or link error is never a kill.
 

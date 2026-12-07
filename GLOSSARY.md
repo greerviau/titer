@@ -17,8 +17,8 @@ Code, docs, the report, and the repo skill use these terms with these meanings.
 - Killed: a mutant that makes a selected test fail.
 - Survivor: a mutant that the changed tests do not kill.
 - Unchanged from base: a mutant whose code also appears in the base lines that its hunk replaces. The change may only have moved or reformatted that code.
-- Not executed: a survivor whose line the changed tests never run. The sentinel check detects this.
-- Sentinel: a raise, throw, or Rust abort inserted before the statement that encloses a survivor's line, or inside the condition when that line is part of an `elif` or `else if` condition that has its lines to itself.
+- Not executed: a mutant on a line that the changed tests never run. A sentinel run on a survivor's line detects this, as does a sentinel run on each line that coverage of the changed tests shows they never execute, before those mutants run.
+- Sentinel: a raise, throw, or Rust abort inserted before the statement that encloses a mutant's line, or inside the condition when that line is part of an `elif` or `else if` condition that has its lines to itself.
 - Caught by other tests: a survivor that the other tests in the changed test files kill.
 - Not run: a mutant whose run, canary, or survivor follow-up the budget did not let finish.
 - No result: a run in which zero tests executed or every test skipped. It is never a kill or a survivor.

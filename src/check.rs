@@ -254,7 +254,7 @@ fn crap_tier(ctx: &Context, report: &mut Report) -> anyhow::Result<()> {
     } else {
         None
     };
-    let coverage = match text.as_deref().map(crate::crap::Coverage::parse) {
+    let coverage = match text.as_deref().map(crate::coverage::Coverage::parse) {
         Some(Ok(c)) => Some(c),
         Some(Err(e)) => {
             report.warnings.push(format!("cannot read coverage: {e:#}"));
