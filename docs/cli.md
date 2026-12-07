@@ -43,6 +43,7 @@ titer check [OPTIONS]
 |---|---|
 | `--base REF` | The base ref. Defaults to `base` in `titer.toml`, then to the remote default branch. |
 | `--only TIERS` | Runs only these tiers, comma separated: `scan`, `prove`, `mutate`, `crap`. |
+| `--runner NAME` | Checks only this runner from `titer.toml` and prints a [partial report](#titer-merge). Repeat it for more runners. A name that `titer.toml` does not define exits 2. |
 | `--json` | Prints the JSON report on stdout instead of the text summary. |
 | `--budget DURATION` | The deadline for mutation, counted from the start of the check, for example `120s` or `3m`. titer stops every canary, mutant, and survivor follow-up run at the deadline, and mutants they leave unfinished are `not_run`. The head and base test runs keep their own timeouts, so a check can run longer. |
 | `--workers N` | The number of mutation workers. Defaults to a value sized from cores and memory. |
@@ -53,13 +54,27 @@ titer check [OPTIONS]
 | `--commit SHA` | The commit the Markdown summary names in its heading. |
 | `--annotations FILE` | Also writes GitHub workflow commands that annotate the diff to this file. |
 
+## titer merge
+
+```sh
+titer merge [OPTIONS] FILE...
+```
+
+`merge` combines partial reports into one report and its gate. Run `titer check --runner NAME --json` once per runner, for example in one CI job each, save each report, and pass them all to `merge`. When the reports cover every runner, the merged report and gate are the ones a full `titer check` gives, apart from timing. Its `timing` adds up the partials' durations.
+
+A partial report's gate only reports errors, such as a changed test that fails on head, so `check --runner` exits 0 or 2. Its `partial` field names the runners it covers, whether their changes touch source, and the `[gate]` rules. `merge` evaluates the gate once, on the merged report. When any partial's gate is an error, the merged gate is an error with those reasons.
+
+`merge` exits 2 without merging when a file is not a partial report, or when the reports differ in base sha, head tree, tiers, or `[gate]` rules, or cover a runner twice.
+
+It takes the output options of `check`: `--json`, `--markdown`, `--link-base`, `--commit`, and `--annotations`.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | The gate passes. |
+| 0 | The gate passes, or `check --runner` wrote a partial report. |
 | 1 | The gate fails. |
-| 2 | The check could not run: a changed test fails on head, the canary survives, the config is invalid, or a git command fails. |
+| 2 | The check could not run: a changed test fails on head, the canary survives, the config is invalid, or a git command fails. For `merge`, a file cannot be read or the reports cannot be merged. |
 
 [How titer works](how-it-works.md#the-gate) describes what the gate checks.
 
@@ -87,6 +102,7 @@ titer check [OPTIONS]
 | `warnings` | Problems that did not stop the check. |
 | `not_analyzed` | Changed files titer does not analyze. |
 | `timing` | How long each tier and the whole check took, and the number of mutation workers. |
+| `partial` | On a report from `check --runner`: the runners it covers, whether their changes touch source, and the `[gate]` rules. `null` otherwise. |
 
 ## Environment variables
 

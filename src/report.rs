@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::config::GateConfig;
 use crate::exit;
 
 /// Bumped on any breaking change to the report shape.
@@ -30,6 +31,9 @@ pub struct Report {
     pub mutants: Vec<Mutant>,
     pub crap: Vec<CrapScore>,
     pub timing: Timing,
+    /// Present on a partial report from `titer check --runner`. Its gate reports only
+    /// errors; `titer merge` decides the gate.
+    pub partial: Option<Partial>,
 }
 
 impl Report {
@@ -49,6 +53,7 @@ impl Report {
             mutants: Vec::new(),
             crap: Vec::new(),
             timing: Timing::default(),
+            partial: None,
         }
     }
 
@@ -64,6 +69,18 @@ impl Default for Report {
     fn default() -> Self {
         Report::new()
     }
+}
+
+/// What a partial report covers, and what the merge needs to decide the gate.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Partial {
+    /// The runners this report checked, in titer.toml order.
+    pub runners: Vec<String>,
+    /// The covered runners' changes touch supported source lines.
+    pub touches_source: bool,
+    /// The `[gate]` rules from titer.toml.
+    pub gate: GateConfig,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash)]

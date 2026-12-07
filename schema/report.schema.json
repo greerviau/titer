@@ -121,6 +121,29 @@
       ],
       "type": "object"
     },
+    "GateConfig": {
+      "additionalProperties": false,
+      "description": "Opt-in gate rules. By default the gate fails only on unproven changes.",
+      "properties": {
+        "fail_on_crap": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fail_on_passes_on_base": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fail_on_scan": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fail_on_survivors": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "GateStatus": {
       "enum": [
         "pass",
@@ -290,6 +313,33 @@
           "type": "string"
         }
       ]
+    },
+    "Partial": {
+      "additionalProperties": false,
+      "description": "What a partial report covers, and what the merge needs to decide the gate.",
+      "properties": {
+        "gate": {
+          "$ref": "#/$defs/GateConfig",
+          "description": "The `[gate]` rules from titer.toml."
+        },
+        "runners": {
+          "description": "The runners this report checked, in titer.toml order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "touches_source": {
+          "description": "The covered runners' changes touch supported source lines.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "runners",
+        "touches_source",
+        "gate"
+      ],
+      "type": "object"
     },
     "TestResult": {
       "additionalProperties": false,
@@ -506,6 +556,17 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "partial": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Partial"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Present on a partial report from `titer check --runner`. Its gate reports only\nerrors; `titer merge` decides the gate."
     },
     "schema_version": {
       "type": "string"

@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use crate::deadline::Deadline;
 use crate::detect::{self, Detection};
-use crate::gate;
+use crate::merge;
 use crate::mutate;
 use crate::process;
 use crate::prove::{self, HeadRun};
-use crate::report::{Gate, Report, Tier};
+use crate::report::{Gate, Partial, Report, Tier};
 use crate::runner::Runner;
 use crate::scan;
 use crate::session::Session;
@@ -24,6 +24,8 @@ pub struct CheckOptions {
     pub workers: Option<u32>,
     pub mutants: Option<PathBuf>,
     pub coverage: Option<PathBuf>,
+    /// Check only these runners and return a partial report. Empty checks every runner.
+    pub runners: Vec<String>,
 }
 
 /// Everything the tiers share during one check.
@@ -34,9 +36,15 @@ pub struct Context {
     pub options: CheckOptions,
     pub started: Instant,
     pub budget: Duration,
+    /// Per runner, whether this check covers it.
+    pub covered: Vec<bool>,
 }
 
 impl Context {
+    pub fn covers(&self, runner: usize) -> bool {
+        self.covered[runner]
+    }
+
     pub fn wants(&self, tier: Tier) -> bool {
         self.options.tiers.contains(&tier)
     }
@@ -47,8 +55,19 @@ impl Context {
     }
 }
 
-/// Runs a check from `cwd`, which must be inside a git checkout that has opted in.
+/// Runs a check from `cwd`, which must be inside a git checkout that has opted in. With
+/// `options.runners`, it returns the partial report for those runners, which `merge`
+/// combines with the others; otherwise the full report with its gate.
 pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
+    let report = run_partial(cwd, options)?;
+    if options.runners.is_empty() {
+        merge::merge(vec![report])
+    } else {
+        Ok(report)
+    }
+}
+
+fn run_partial(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     let started = Instant::now();
     process::install_signal_handlers()?;
     let session = Session::open(cwd, options.base.as_deref())?;
@@ -59,7 +78,25 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
         .cloned()
         .map(Runner::new)
         .collect();
-    let detection = detect::detect(&session, &runners)?;
+    for name in &options.runners {
+        if !runners.iter().any(|r| r.name() == name) {
+            anyhow::bail!(
+                "invalid --runner {name:?}: titer.toml has no runner by that name; its runners are {}",
+                runners
+                    .iter()
+                    .map(|r| format!("{:?}", r.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    let covered: Vec<bool> = runners
+        .iter()
+        .map(|r| options.runners.is_empty() || options.runners.iter().any(|n| n == r.name()))
+        .collect();
+    // Detection classifies with every runner, since the deepest runner dir owns a file.
+    let mut detection = detect::detect(&session, &runners)?;
+    detection.retain_runners(&runners, |r| covered[r]);
     let budget = options.budget.unwrap_or(session.config.mutate.budget);
     let ctx = Context {
         session,
@@ -68,6 +105,7 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
         options: options.clone(),
         started,
         budget,
+        covered,
     };
     let mut report = Report::new();
     report.base_ref = Some(ctx.session.base_ref.clone());
@@ -75,9 +113,22 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     report.head_tree = Some(ctx.session.head_tree.clone());
     report.tiers = options.tiers.clone();
     report.not_analyzed = ctx.detection.not_analyzed.clone();
+    report.partial = Some(Partial {
+        runners: ctx
+            .runners
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ctx.covers(*i))
+            .map(|(_, r)| r.name().to_string())
+            .collect(),
+        touches_source: !ctx.detection.sources.is_empty(),
+        gate: ctx.session.config.gate.clone(),
+    });
     // The warnings are about how tests are selected, which only prove and mutate do.
     if ctx.wants(Tier::Prove) || ctx.wants(Tier::Mutate) {
-        report.warnings.extend(ctx.detection.warnings.clone());
+        report
+            .warnings
+            .extend(ctx.detection.warnings.iter().map(|(_, w)| w.clone()));
     }
     // Only prove runs base, and base's worktree links head's dependency dirs.
     if ctx.wants(Tier::Prove) && !ctx.detection.lockfiles.is_empty() {
@@ -92,7 +143,7 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
 
     if ctx.wants(Tier::Scan) {
         let tier_started = Instant::now();
-        report.findings = scan::scan(&ctx.session, &ctx.runners)?;
+        report.findings = scan::scan(&ctx.session, &ctx.runners, |r| ctx.covers(r))?;
         report.timing.scan_ms = Some(elapsed_ms(tier_started));
     }
     if ctx.wants(Tier::Prove) || ctx.wants(Tier::Mutate) {
@@ -145,8 +196,12 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
         crap_tier(&ctx, &mut report)?;
         report.timing.crap_ms = Some(elapsed_ms(tier_started));
     }
-    let touches_source = !ctx.detection.sources.is_empty();
-    gate::evaluate(&mut report, &ctx.session.config.gate, touches_source);
+    if report.gate.status != crate::report::GateStatus::Error {
+        report.gate.reasons = vec![
+            "a partial report: titer merge combines it with the other runners' reports and decides the gate"
+                .to_string(),
+        ];
+    }
     report.timing.total_ms = elapsed_ms(started);
     Ok(report)
 }

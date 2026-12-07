@@ -688,10 +688,10 @@ pub fn run(
     }
     let canaries = canaries(ctx, &worktrees, &plans, &modules)?;
     let unloaded = canaries.unloaded;
-    if !unloaded.is_empty() {
+    // One warning per module, so a report checked one runner at a time words it the same.
+    for module in &unloaded {
         warnings.push(format!(
-            "the selected tests never load {}; its mutants are reported as not executed",
-            unloaded.join(", ")
+            "the selected tests never load {module}; its mutants are reported as not executed"
         ));
     }
 

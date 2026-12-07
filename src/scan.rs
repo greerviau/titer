@@ -14,7 +14,13 @@ use crate::report::{Finding, FindingKind};
 use crate::runner::Runner;
 use crate::session::Session;
 
-pub fn scan(session: &Session, runners: &[Runner]) -> anyhow::Result<Vec<Finding>> {
+/// Findings for the test files of the runners that `covers` accepts, and for every changed
+/// snapshot file, which belongs to no runner.
+pub fn scan(
+    session: &Session,
+    runners: &[Runner],
+    covers: impl Fn(usize) -> bool,
+) -> anyhow::Result<Vec<Finding>> {
     let classifier = Classifier::in_checkout(runners, session.git.root())?;
     let mut findings = Vec::new();
     for change in &session.changes.files {
@@ -69,7 +75,7 @@ pub fn scan(session: &Session, runners: &[Runner]) -> anyhow::Result<Vec<Finding
             | Role::Source {
                 runner,
                 lang: Lang::Rust,
-            } => runner,
+            } if covers(runner) => runner,
             _ => continue,
         };
         let new_path = new_path.filter(|_| new_is_test);

@@ -35,6 +35,14 @@ enum Command {
     },
     /// Check whether the tests in the change against the base ref test the change.
     Check(CheckArgs),
+    /// Merge partial reports from `titer check --runner` into one report and its gate.
+    Merge {
+        /// Partial JSON reports of the same base and head.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     /// Print the report's JSON Schema.
     #[command(hide = true)]
     Schema,
@@ -56,9 +64,10 @@ struct CheckArgs {
     /// Run only these tiers, comma separated.
     #[arg(long, value_delimiter = ',', value_parser = parse_tier)]
     only: Option<Vec<Tier>>,
-    /// Print the JSON report on stdout.
-    #[arg(long)]
-    json: bool,
+    /// Check only this runner from titer.toml and write a partial report for `titer merge`.
+    /// Repeat it for more runners.
+    #[arg(long = "runner", value_name = "NAME")]
+    runners: Vec<String>,
     /// Deadline for mutation, counted from the start of the check, for example 120s or 3m.
     /// Canary, mutant, and follow-up runs stop at it. The head and base runs keep their own
     /// timeouts.
@@ -73,6 +82,15 @@ struct CheckArgs {
     /// A coverage file for CRAP: lcov, cobertura XML, or coverage.py JSON.
     #[arg(long)]
     coverage: Option<PathBuf>,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+#[derive(clap::Args, Debug)]
+struct OutputArgs {
+    /// Print the JSON report on stdout.
+    #[arg(long)]
+    json: bool,
     /// Also write a Markdown summary to this file, for a CI job summary or PR comment.
     #[arg(long)]
     markdown: Option<PathBuf>,
@@ -100,6 +118,7 @@ pub fn main() -> ExitCode {
     let code = match cli.command {
         Command::Init { dry_run, update } => run_init(dry_run, update),
         Command::Check(args) => run_check(args),
+        Command::Merge { files, output } => run_merge(&files, &output),
         Command::Exec { base, argv } => run_exec(base.as_deref(), &argv),
         Command::Schema => {
             let schema = crate::report::schema();
@@ -161,6 +180,7 @@ fn run_check(args: CheckArgs) -> u8 {
         workers: args.workers,
         mutants: args.mutants,
         coverage: args.coverage,
+        runners: args.runners,
     };
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
@@ -173,6 +193,27 @@ fn run_check(args: CheckArgs) -> u8 {
         Ok(report) => report,
         Err(e) => Report::error(format!("{e:#}")),
     };
+    emit(&report, &args.output)
+}
+
+fn run_merge(files: &[PathBuf], args: &OutputArgs) -> u8 {
+    let read = |path: &PathBuf| -> anyhow::Result<Report> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("{} is not a titer report: {e}", path.display()))
+    };
+    let report = files
+        .iter()
+        .map(read)
+        .collect::<anyhow::Result<Vec<_>>>()
+        .and_then(crate::merge::merge)
+        .unwrap_or_else(|e| Report::error(format!("{e:#}")));
+    emit(&report, args)
+}
+
+/// Writes the report's outputs and returns the exit code.
+fn emit(report: &Report, args: &OutputArgs) -> u8 {
     if report.gate.status == GateStatus::Error {
         for reason in &report.gate.reasons {
             eprintln!("titer: {reason}");
@@ -181,9 +222,9 @@ fn run_check(args: CheckArgs) -> u8 {
     let outputs = [
         (
             &args.markdown,
-            crate::summary::markdown(&report, args.link_base.as_deref(), args.commit.as_deref()),
+            crate::summary::markdown(report, args.link_base.as_deref(), args.commit.as_deref()),
         ),
-        (&args.annotations, crate::summary::annotations(&report)),
+        (&args.annotations, crate::summary::annotations(report)),
     ];
     for (path, text) in outputs {
         if let Some(path) = path
@@ -195,11 +236,11 @@ fn run_check(args: CheckArgs) -> u8 {
     }
     let mut stdout = std::io::stdout().lock();
     let written = if args.json {
-        serde_json::to_writer_pretty(&mut stdout, &report)
+        serde_json::to_writer_pretty(&mut stdout, report)
             .map_err(std::io::Error::from)
             .and_then(|()| writeln!(stdout))
     } else {
-        stdout.write_all(render_text(&report).as_bytes())
+        stdout.write_all(render_text(report).as_bytes())
     };
     if let Err(e) = written {
         eprintln!("titer: cannot write the report: {e}");

@@ -192,13 +192,27 @@ pub struct Detection {
     pub functions: Vec<ChangedFunction>,
     /// Changed files titer does not analyze.
     pub not_analyzed: Vec<String>,
-    /// Changed tests that the runner cannot select apart from other tests.
-    pub warnings: Vec<String>,
+    /// Changed tests that the runner cannot select apart from other tests, with their runner.
+    pub warnings: Vec<(usize, String)>,
     /// Changed lockfiles under a runner that links dependency dirs from the checkout.
     pub lockfiles: Vec<String>,
 }
 
 impl Detection {
+    /// Drops the changed tests, sources, functions, and warnings of runners that `keep`
+    /// rejects. Paths stay, since base needs every changed test path to build.
+    pub fn retain_runners(&mut self, runners: &[Runner], keep: impl Fn(usize) -> bool) {
+        self.tests.retain(|t| {
+            runners
+                .iter()
+                .position(|r| r.name() == t.runner)
+                .is_some_and(&keep)
+        });
+        self.sources.retain(|s| keep(s.runner));
+        self.functions.retain(|f| keep(f.runner));
+        self.warnings.retain(|(r, _)| keep(*r));
+    }
+
     pub fn tests_for(&self, runner: &str) -> Vec<TestCase> {
         self.tests
             .iter()
@@ -248,7 +262,9 @@ pub fn detect(session: &Session, runners: &[Runner]) -> anyhow::Result<Detection
                 let found =
                     changed_tests(&runners[runner], &path, lang, &source, &change.added, false);
                 detection.tests.extend(found.tests);
-                detection.warnings.extend(found.warnings);
+                detection
+                    .warnings
+                    .extend(found.warnings.into_iter().map(|w| (runner, w)));
             }
             Role::Support { runner } => detection.test_paths.push((runner, path)),
             Role::Source { runner, lang } => {
@@ -266,7 +282,9 @@ pub fn detect(session: &Session, runners: &[Runner]) -> anyhow::Result<Detection
                         detection.test_files.push((runner, path.clone()));
                     }
                     detection.tests.extend(found.tests);
-                    detection.warnings.extend(found.warnings);
+                    detection
+                        .warnings
+                        .extend(found.warnings.into_iter().map(|w| (runner, w)));
                     // Test code is never a mutant's target and never makes a change touch
                     // source. A line it shares with other code still counts.
                     let test_lines = lang::rust::test_lines(&source);
