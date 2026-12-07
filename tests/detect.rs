@@ -182,8 +182,9 @@ fn warns_only_about_changed_tests_that_share_a_selector() {
         .collect();
     let detection = detect(&session, &runners).unwrap();
 
+    let warnings: Vec<String> = detection.warnings.into_iter().map(|(_, w)| w).collect();
     assert_eq!(
-        detection.warnings,
+        warnings,
         vec![
             "test \"test_x\" is defined 2 times in api/tests/test_dup.py; only the last definition runs"
                 .to_string(),

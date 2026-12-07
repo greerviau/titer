@@ -6,7 +6,34 @@
 //! `[gate]` asks for it.
 
 use crate::config::GateConfig;
-use crate::report::{Gate, GateStatus, MutantOutcome, Report, Tier};
+use crate::report::{Gate, GateStatus, HeadStatus, MutantOutcome, Report, TestResult, Tier};
+
+/// The error gate when changed tests fail on head, which no verdict can mean anything after.
+pub fn head_not_green(tests: &[TestResult]) -> Option<Gate> {
+    let red: Vec<&str> = tests
+        .iter()
+        .filter(|t| t.head == HeadStatus::Red)
+        .map(|t| t.id.as_str())
+        .collect();
+    (!red.is_empty()).then(|| {
+        Gate::error(format!(
+            "head is not green: {} changed test(s) fail on head: {}",
+            red.len(),
+            red.join(", ")
+        ))
+    })
+}
+
+/// The error gate when every canary survived, so the worktrees never load the mutated code.
+pub fn canaries_unloaded(canaries: usize, unloaded: &[String]) -> Option<Gate> {
+    (canaries > 0 && unloaded.len() == canaries).then(|| {
+        Gate::error(format!(
+            "the canary survived in every mutated module ({}): the worktree is not loading the code titer mutates. \
+             An editable install, a PYTHONPATH that points at the checkout, or a Cargo path dependency outside the repo can cause this.",
+            unloaded.join(", ")
+        ))
+    })
+}
 
 pub fn evaluate(report: &mut Report, config: &GateConfig, touches_source: bool) {
     if report.gate.status == GateStatus::Error {
@@ -111,7 +138,7 @@ pub fn evaluate(report: &mut Report, config: &GateConfig, touches_source: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{HeadStatus, Mutant, MutantSource, Operator, TestResult, Verdict};
+    use crate::report::{Mutant, MutantSource, Operator, Verdict};
 
     fn test(verdict: Verdict) -> TestResult {
         TestResult {
