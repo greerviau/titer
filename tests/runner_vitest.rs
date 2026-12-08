@@ -55,7 +55,7 @@ fn fixture() -> Fixture {
 fn runner() -> Runner {
     let vitest = fixture_node_modules().join(".bin/vitest");
     let toml = format!(
-        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"{}\", \"run\"]\n",
+        "[[runner]]\nkind = \"vitest\"\nwarm = true\ncwd = \"web\"\ncommand = [\"{}\", \"run\"]\n",
         vitest.display()
     );
     Runner::new(Config::parse(&toml).unwrap().runners.remove(0))
@@ -449,6 +449,32 @@ fn a_run_that_kills_the_warm_vitest_reruns_in_its_own_process() {
 }
 
 #[test]
+fn a_vitest_runner_runs_a_process_per_mutant_unless_it_sets_warm() {
+    for (setting, loads) in [("", 3), ("warm = true\n", 1)] {
+        let repo = fixture();
+        repo.write(
+            "web/vite.config.ts",
+            "import { appendFileSync } from \"node:fs\";\n\nappendFileSync(\"loads.txt\", \"x\");\nexport default {};\n",
+        );
+        let toml = format!(
+            "[[runner]]\nkind = \"vitest\"\n{setting}cwd = \"web\"\ncommand = [\"{}\", \"run\"]\n",
+            fixture_node_modules().join(".bin/vitest").display()
+        );
+        let runner = Runner::new(Config::parse(&toml).unwrap().runners.remove(0));
+        let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
+        let mut warm = Warm::default();
+
+        for _ in 0..3 {
+            let run = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+            assert_eq!(statuses(&run, &cases), [CaseResult::Passed], "{run:?}");
+        }
+
+        let loaded = std::fs::read_to_string(repo.path().join("web/loads.txt")).unwrap();
+        assert_eq!(loaded.len(), loads, "{setting:?}");
+    }
+}
+
+#[test]
 fn a_command_that_does_not_name_vitest_runs_a_process_per_run() {
     let repo = fixture();
     repo.write(
@@ -458,8 +484,7 @@ fn a_command_that_does_not_name_vitest_runs_a_process_per_run() {
             fixture_node_modules().join(".bin/vitest").display()
         ),
     );
-    let toml =
-        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"npm\", \"test\", \"--\"]\n";
+    let toml = "[[runner]]\nkind = \"vitest\"\nwarm = true\ncwd = \"web\"\ncommand = [\"npm\", \"test\", \"--\"]\n";
     let runner = Runner::new(Config::parse(toml).unwrap().runners.remove(0));
     let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
     let mut warm = Warm::default();
@@ -566,7 +591,7 @@ fn a_command_that_wraps_vitest_keeps_what_the_wrapper_sets() {
         "import { it, expect } from \"vitest\";\n\nit(\"sees the wrapper\", () => {\n  expect(process.env.FROM_COMMAND).toBe(\"yes\");\n});\n",
     );
     let toml = format!(
-        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"env\", \"FROM_COMMAND=yes\", \"{}\", \"run\"]\n",
+        "[[runner]]\nkind = \"vitest\"\nwarm = true\ncwd = \"web\"\ncommand = [\"env\", \"FROM_COMMAND=yes\", \"{}\", \"run\"]\n",
         fixture_node_modules().join(".bin/vitest").display()
     );
     let runner = Runner::new(Config::parse(&toml).unwrap().runners.remove(0));
@@ -705,7 +730,7 @@ fn a_changed_filter_in_the_command_holds_for_every_warm_run() {
     repo.commit_all("base");
     repo.write("web/a.ts", "export const value = 1; // changed\n");
     let toml = format!(
-        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"{}\", \"run\", \"--changed\", \"HEAD\"]\n",
+        "[[runner]]\nkind = \"vitest\"\nwarm = true\ncwd = \"web\"\ncommand = [\"{}\", \"run\", \"--changed\", \"HEAD\"]\n",
         fixture_node_modules().join(".bin/vitest").display()
     );
     let runner = Runner::new(Config::parse(&toml).unwrap().runners.remove(0));
@@ -754,8 +779,7 @@ fn a_wrapper_script_named_vitest_keeps_what_it_sets() {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let toml =
-        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"tools/vitest\", \"run\"]\n";
+    let toml = "[[runner]]\nkind = \"vitest\"\nwarm = true\ncwd = \"web\"\ncommand = [\"tools/vitest\", \"run\"]\n";
     let runner = Runner::new(Config::parse(toml).unwrap().runners.remove(0));
     let cases = vec![case(
         &runner,
@@ -785,7 +809,7 @@ fn assert_warm_matches_fresh_with(args: &str, cases_of: impl Fn(&Runner) -> Vec<
     let repo = fixture();
     repo.write("web/src/other.test.ts", "import { it, expect } from \"vitest\";\n\nit(\"other\", () => {\n  expect(1).toBe(1);\n});\n");
     let toml = format!(
-        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"{}\", \"run\", {args}]\n",
+        "[[runner]]\nkind = \"vitest\"\nwarm = true\ncwd = \"web\"\ncommand = [\"{}\", \"run\", {args}]\n",
         fixture_node_modules().join(".bin/vitest").display()
     );
     let runner = Runner::new(Config::parse(&toml).unwrap().runners.remove(0));

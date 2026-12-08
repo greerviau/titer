@@ -265,7 +265,7 @@ impl Runner {
         edited: &str,
     ) -> anyhow::Result<TestRun> {
         match self.config.kind {
-            RunnerKind::Vitest if req.fail_fast && !warm.cold => {
+            RunnerKind::Vitest if self.config.warm && req.fail_fast && !warm.cold => {
                 vitest::run_warm(self, warm, req, edited)
             }
             _ => self.run(req),
@@ -274,7 +274,7 @@ impl Runner {
 
     /// Starts `warm`'s long-lived process, when the runner has one, without waiting for it.
     pub fn prestart(&self, warm: &mut Warm, worktree: &Path, scratch: &Path) {
-        if self.config.kind == RunnerKind::Vitest {
+        if self.config.kind == RunnerKind::Vitest && self.config.warm {
             vitest::prestart(self, warm, worktree, scratch);
         }
     }
