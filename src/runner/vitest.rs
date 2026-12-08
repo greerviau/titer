@@ -77,8 +77,8 @@ fn run_flags(runner: &Runner, worktree: &Path, fail_fast: bool) -> Vec<String> {
     args
 }
 
-/// Runs the request, with `exec` running each attempt: it gets the report path, the
-/// selectors, and the time the request has spent since `started`.
+/// The warm and fresh paths share this retry loop and report parsing, so a test gets the
+/// same result whichever path runs it.
 fn run_with(
     runner: &Runner,
     req: &RunRequest,

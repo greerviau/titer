@@ -4,10 +4,11 @@
 // runs a process per mutant.
 // argv: TAG VITEST_PACKAGE_DIR VITEST_ARGS...; requests and replies are one JSON line each.
 import { Writable } from "node:stream";
-import { createRequire } from "node:module";
+import module, { createRequire } from "node:module";
+import fs, { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const [tag, packageDir, ...argv] = process.argv.slice(2);
 const reply = (value) => process.stdout.write(`${tag}${JSON.stringify(value)}\n`);
@@ -61,6 +62,43 @@ if (options.exclude) {
   delete options.exclude;
 }
 if (typeof options.typecheck?.only === "boolean") options.typecheck.enabled ??= true;
+// A config can read any file while it loads, and what it reads stays fixed for the life of
+// this vitest. Every file opened or loaded during startup therefore counts as a config
+// dependency, so that a mutant of one runs fresh.
+const read = new Set();
+const note = (file) => {
+  try {
+    const path = file instanceof URL || String(file).startsWith("file:") ? fileURLToPath(file) : file;
+    if (typeof path !== "string") return;
+    // titer never mutates installed packages, and vitest itself loads thousands of them.
+    const keep = (abs) => abs.split(sep).includes("node_modules") || read.add(abs);
+    keep(resolve(path));
+    keep(realpathSync(path));
+  } catch {}
+};
+if (typeof module.registerHooks !== "function") {
+  unsupported("node cannot report the modules a config loads");
+}
+const hooks = module.registerHooks({
+  load(url, context, next) {
+    if (url.startsWith("file:")) note(url);
+    return next(url, context);
+  },
+});
+const patched = [
+  [fs, ["readFileSync", "readFile", "openSync", "open", "createReadStream"]],
+  [fs.promises, ["readFile", "open"]],
+].flatMap(([owner, names]) =>
+  names.map((name) => {
+    const original = owner[name];
+    owner[name] = function (file, ...rest) {
+      note(file);
+      return original.call(this, file, ...rest);
+    };
+    return () => (owner[name] = original);
+  }),
+);
+module.syncBuiltinESMExports();
 let vitest;
 try {
   vitest = await api.createVitest("test", { ...options, watch: false }, {}, {
@@ -70,6 +108,10 @@ try {
   });
 } catch (error) {
   unsupported(`vitest did not start: ${error?.message ?? error}`);
+} finally {
+  for (const restore of patched) restore();
+  module.syncBuiltinESMExports();
+  hooks.deregister();
 }
 const missing = [
   "standalone",
@@ -133,11 +175,15 @@ await vitest.standalone();
 log = "";
 // Each run ends by dropping --changed and --related, as if it were watch mode's first run.
 const selection = { changed: vitest.config.changed, related: vitest.config.related };
-// The root config, each project's config, and the files they import load once, at startup.
-const deps = [vitest, ...projects].flatMap((p) => [
-  ...(p.vite?.config?.configFile ? [p.vite.config.configFile] : []),
-  ...(p.vite?.config?.configFileDependencies ?? []),
-]);
+// The root config, each project's config, and the files they import or read load once, at
+// startup.
+const deps = [
+  ...[vitest, ...projects].flatMap((p) => [
+    ...(p.vite?.config?.configFile ? [p.vite.config.configFile] : []),
+    ...(p.vite?.config?.configFileDependencies ?? []),
+  ]),
+  ...read,
+];
 reply({ ready: true, deps });
 
 for await (const line of createInterface({ input: process.stdin })) {

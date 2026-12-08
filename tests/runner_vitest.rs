@@ -655,6 +655,20 @@ fn a_file_the_root_config_imports_runs_in_a_fresh_process_once_edited() {
 }
 
 #[test]
+fn a_file_the_root_config_reads_runs_in_a_fresh_process_once_edited() {
+    let test = "import { it, expect } from \"vitest\";\n\ndeclare const VALUE: number;\nit(\"value\", () => {\n  expect(VALUE).toBe(1);\n});\n";
+    let configs = [
+        "import { readFileSync } from \"node:fs\";\n\nconst value = Number(readFileSync(new URL(\"./settings.ts\", import.meta.url), \"utf8\").match(/\\d+/)[0]);\nexport default { define: { VALUE: value } };\n",
+        "import fs from \"node:fs\";\n\nconst text = await fs.promises.readFile(\"settings.ts\", \"utf8\");\nexport default { define: { VALUE: Number(text.match(/\\d+/)[0]) } };\n",
+        "const file = \"./settings\" + \".ts\";\nconst { value } = await import(new URL(file, import.meta.url).href);\nexport default { define: { VALUE: value } };\n",
+    ];
+    for config in configs {
+        let repo = root_config_fixture(config, test);
+        assert_settings_edit_matches_a_fresh_process(&repo);
+    }
+}
+
+#[test]
 fn a_root_global_setup_runs_in_a_fresh_process_per_run() {
     let repo = root_config_fixture(
         "export default {\n  test: { globalSetup: [\"./setup.ts\"], projects: [\"./vitest.one.config.ts\"] },\n};\n",
