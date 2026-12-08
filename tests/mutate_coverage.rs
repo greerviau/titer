@@ -448,6 +448,36 @@ fn a_sentinel_marks_its_run_in_a_module_that_defines_its_own_open() {
     assert_eq!(killed, on_line(&without, 9), "{report:#}");
 }
 
+/// A test that runs app.py's text through exec while an audit hook denies frame
+/// introspection, and catches what a sentinel raises there.
+fn denied_introspection_repo(python: &str) -> Fixture {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
+    )
+    .write("app.py", "def f(x):\n    return x\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.py", "def f(x):\n    return x * 2\n").write(
+        "test_app.py",
+        "import pathlib\nimport sys\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    active = [True]\n\n    def deny(event, args):\n        if active[0] and event == \"object.__getattr__\":\n            raise PermissionError(\"denied\")\n\n    sys.addaudithook(deny)\n    try:\n        assert ns[\"f\"](3) == 6\n    except (SystemExit, PermissionError):\n        pass\n    finally:\n        active[0] = False\n",
+    );
+    repo
+}
+
+#[test]
+fn a_sentinel_whose_setup_an_audit_hook_denies_still_sends_its_mutants_to_run() {
+    let without = check(&denied_introspection_repo(&fixture_python()));
+
+    let report = check(&denied_introspection_repo(&fixture_python_with_coverage()));
+
+    let killed = on_line(&report, 2);
+    assert_eq!(killed.len(), 3, "{report:#}");
+    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
+    assert_eq!(killed, on_line(&without, 2), "{report:#}");
+}
+
 /// A module with its own `Reflect` and `globalThis`, run through `new Function` by
 /// a test that catches the sentinel's Error.
 fn shadowing_vitest_repo() -> Fixture {

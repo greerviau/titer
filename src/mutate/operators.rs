@@ -704,7 +704,8 @@ pub fn sentinel(lang: Lang, source: &str, line: u32) -> Option<String> {
     marked_sentinel(lang, source, line, None)
 }
 
-/// [`sentinel`], whose raise first writes `marker` when one is given.
+/// [`sentinel`], whose raise first writes `marker` when one is given. A marked Python
+/// sentinel calls the helper that [`sentinels`] adds to the text.
 fn marked_sentinel(lang: Lang, source: &str, line: u32, marker: Option<&Path>) -> Option<String> {
     let tree = lang.parse(source)?;
     let row = line.checked_sub(1)? as usize;
@@ -761,9 +762,9 @@ fn marked_sentinel(lang: Lang, source: &str, line: u32, marker: Option<&Path>) -
     (had_errors || parses).then_some(out)
 }
 
-/// Sentinels for several lines in one text. Each writes `marker` before it raises, so a
-/// test that swallows one sentinel and then reaches another, or that passes anyway, still
-/// shows that a probed line ran. Returns the text and the lines that got a sentinel: a line
+/// Sentinels for several lines in one text. Each writes `marker` before it raises, or, in
+/// Python, before it ends the process, so a test that swallows one sentinel and then reaches
+/// another, or that passes anyway, still shows that a probed line ran. Returns the text and the lines that got a sentinel: a line
 /// that gets none alone, or whose sentinel overlaps another line's, is left out. None when no
 /// line gets one or the result does not parse.
 pub fn sentinels(
@@ -804,6 +805,9 @@ pub fn sentinels(
     for (start, end, replacement, _) in kept.iter().rev() {
         out.replace_range(*start..*end, replacement);
     }
+    if lang == Lang::Python {
+        out = python_sentinel_helper(&out, marker);
+    }
     let had_errors = lang.parse(source).is_none_or(|t| t.root_node().has_error());
     let parses = lang.parse(&out).is_some_and(|t| !t.root_node().has_error());
     if !(had_errors || parses) {
@@ -814,22 +818,30 @@ pub fn sentinels(
     Some((out, probed))
 }
 
-/// The exception a Python sentinel raises, written as an expression that first writes
-/// `marker` when one is given. The marked form takes its builtins from a fresh generator's
-/// frame, as `b`, so names the module binds itself, such as its own `open`, cannot stop the
-/// marker or the raise. It writes the marker in a `__del__`, whose exception Python reports
-/// and drops, and when no marker exists afterwards it ends the process with `os._exit`, which
-/// no test can catch and no audit hook sees, so a failed write fails the run.
+/// The exception a Python sentinel raises, as an expression. With a marker it calls the
+/// helper that [`python_sentinel_helper`] defines, which never returns.
 fn python_exit(marker: Option<&Path>) -> String {
     match marker {
         None => "SystemExit(\"titer sentinel\")".to_string(),
-        Some(m) => {
-            let m = js_string(m);
-            format!(
-                "(lambda b: (lambda o: (b[\"type\"](\"titer\", (), {{\"__del__\": lambda s: b[\"open\"]({m}, \"w\").close()}})() and o.path.exists({m}) or o._exit(70)) and b[\"SystemExit\"](\"titer sentinel\"))(b[\"__import__\"](\"os\")))((_ for _ in ()).gi_frame.f_builtins)"
-            )
-        }
+        Some(_) => format!("{PYTHON_SENTINEL}()"),
     }
+}
+
+const PYTHON_SENTINEL: &str = "_titer_sentinel";
+
+/// `source` with the helper that marked Python sentinels call, after any `from __future__`
+/// imports. The helper binds `os` when the module loads, before the module can bind names
+/// of its own, writes `marker` with `os.open`, and then ends the process with `os._exit`
+/// whether or not the write raised. No test can catch that exit, and no audit hook sees it,
+/// so any failure in the sentinel fails the run and its mutants run as usual.
+fn python_sentinel_helper(source: &str, marker: &Path) -> String {
+    let at = python_after_future_imports(source);
+    format!(
+        "{}def {PYTHON_SENTINEL}(_os=__import__(\"os\")):\n    try:\n        _os.close(_os.open({}, _os.O_WRONLY | _os.O_CREAT))\n    finally:\n        _os._exit(70)\n{}",
+        &source[..at],
+        js_string(marker),
+        &source[at..]
+    )
 }
 
 /// What, in a file matching one of the globs, shows that the repo may run code where a
@@ -1273,11 +1285,12 @@ def g():
         let marker = Path::new("/run/m");
         let py = "def f(x):\n    if x > 1:\n        return 2\n    elif x < 0:\n        return 3\n    y = (x +\n         1)\n    return y\n";
         let (out, probed) = sentinels(Lang::Python, py, &[3, 4, 7, 8], marker).unwrap();
-        let exit = "(lambda b: (lambda o: (b[\"type\"](\"titer\", (), {\"__del__\": lambda s: b[\"open\"](\"/run/m\", \"w\").close()})() and o.path.exists(\"/run/m\") or o._exit(70)) and b[\"SystemExit\"](\"titer sentinel\"))(b[\"__import__\"](\"os\")))((_ for _ in ()).gi_frame.f_builtins)";
+        let exit = "_titer_sentinel()";
+        let helper = "def _titer_sentinel(_os=__import__(\"os\")):\n    try:\n        _os.close(_os.open(\"/run/m\", _os.O_WRONLY | _os.O_CREAT))\n    finally:\n        _os._exit(70)\n";
         assert_eq!(
             out,
             format!(
-                "def f(x):\n    if x > 1:\n        raise {exit}\n        return 2\n    elif (_ for _ in ()).throw({exit}) or (x < 0):\n        return 3\n    raise {exit}\n    y = (x +\n         1)\n    raise {exit}\n    return y\n"
+                "{helper}def f(x):\n    if x > 1:\n        raise {exit}\n        return 2\n    elif (_ for _ in ()).throw({exit}) or (x < 0):\n        return 3\n    raise {exit}\n    y = (x +\n         1)\n    raise {exit}\n    return y\n"
             )
         );
         assert_eq!(probed, vec![3, 4, 7, 8]);
@@ -1294,7 +1307,7 @@ def g():
         let (out, _) = sentinels(Lang::Python, raises, &[2], marker).unwrap();
         assert_eq!(
             out,
-            format!("def f():\n    raise {exit}\n    raise SystemExit(2)\n")
+            format!("{helper}def f():\n    raise {exit}\n    raise SystemExit(2)\n")
         );
         // The marked probe of an else-if condition is JavaScript as well as TypeScript.
         let js = "function f(x) {\n  if (x > 1) {\n    return 2;\n  } else if (x < 0) {\n    return 0;\n  }\n  return x;\n}\n";
