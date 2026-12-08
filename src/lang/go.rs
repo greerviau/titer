@@ -33,7 +33,7 @@ pub fn find_tests(root: Node, source: &str) -> Vec<TestDef> {
             skip,
             home: body_scope(body),
         };
-        find_subtests(body, &bindings_with(&[], test_t), source, &mut out);
+        find_subtests(body, &bindings_with(&[], test_t), &[], source, &mut out);
     }
     out
 }
@@ -117,11 +117,21 @@ fn bindings_with<'a>(outer: &[Binding<'a>], inner: Binding<'a>) -> Vec<Binding<'
 /// Each `t.Run("name", func(t *testing.T) { ... })` under `node` on a visible `*testing.T`,
 /// named by a string literal. A callback still sees the enclosing tests' `t`s it does not
 /// hide. A subtest whose name is computed, as in a table loop, has no static name.
-fn find_subtests(node: Node, bindings: &[Binding], source: &str, out: &mut Vec<TestDef>) {
+/// `exclude` holds nodes already searched with the bindings that were visible there.
+fn find_subtests(
+    node: Node,
+    bindings: &[Binding],
+    exclude: &[usize],
+    source: &str,
+    out: &mut Vec<TestDef>,
+) {
     let mut live = bindings.to_vec();
     for child in children(node) {
         if live.is_empty() {
             return;
+        }
+        if exclude.contains(&child.id()) {
+            continue;
         }
         // A header that declares a name, as in `for t := range xs`, hides it for its
         // statement; a statement that declares one hides it for the rest of its block.
@@ -130,6 +140,17 @@ fn find_subtests(node: Node, bindings: &[Binding], source: &str, out: &mut Vec<T
             .filter(|b| !header_binds(child, b.name, source))
             .cloned()
             .collect();
+        if here.len() < live.len() {
+            // The values a header declares from run before the new name exists.
+            let values = header_values(child);
+            for value in &values {
+                find_subtests(*value, &live, exclude, source, out);
+            }
+            let mut skipped = exclude.to_vec();
+            skipped.extend(values.iter().map(|v| v.id()));
+            find_subtests(child, &here, &skipped, source, out);
+            continue;
+        }
         // `t, err := ...` in the block that declares `t` assigns to it; Go allows no
         // redeclaration there.
         let hidden: Vec<&str> = here
@@ -141,7 +162,7 @@ fn find_subtests(node: Node, bindings: &[Binding], source: &str, out: &mut Vec<T
             .map(|b| b.name)
             .collect();
         if !hidden.is_empty() {
-            find_subtests(child, &here, source, out);
+            find_subtests(child, &here, exclude, source, out);
             live.retain(|b| !hidden.contains(&b.name));
             continue;
         }
@@ -161,7 +182,7 @@ fn find_subtests(node: Node, bindings: &[Binding], source: &str, out: &mut Vec<T
                     skip,
                     home: body_scope(body),
                 };
-                find_subtests(body, &bindings_with(&here, inner), source, out);
+                find_subtests(body, &bindings_with(&here, inner), exclude, source, out);
             }
             continue;
         }
@@ -177,8 +198,35 @@ fn find_subtests(node: Node, bindings: &[Binding], source: &str, out: &mut Vec<T
             .into_iter()
             .filter(|b| !shadows(child, b.name, source))
             .collect();
-        find_subtests(child, &visible, source, out);
+        find_subtests(child, &visible, exclude, source, out);
     }
+}
+
+/// The expressions in a statement's header that run before the names it declares exist:
+/// the right side of an initializer, range clause, or receive, and a type switch's value.
+fn header_values(node: Node) -> Vec<Node> {
+    fn field<'t>(n: Node<'t>, name: &str) -> Option<Node<'t>> {
+        n.child_by_field_name(name)
+    }
+    let header = match node.kind() {
+        "if_statement" | "expression_switch_statement" | "type_switch_statement" => {
+            field(node, "initializer")
+        }
+        "for_statement" => children(node)
+            .into_iter()
+            .find(|c| matches!(c.kind(), "for_clause" | "range_clause"))
+            .and_then(|c| match c.kind() {
+                "for_clause" => field(c, "initializer"),
+                _ => Some(c),
+            }),
+        "communication_case" => field(node, "communication"),
+        _ => None,
+    };
+    let mut out: Vec<Node> = header.and_then(|h| field(h, "right")).into_iter().collect();
+    if node.kind() == "type_switch_statement" {
+        out.extend(field(node, "value"));
+    }
+    out
 }
 
 /// The id of the statement list of a function body, the block its parameters belong to.
@@ -744,6 +792,32 @@ func TestOuter(t *testing.T) {
                 "TestOuter/b/child/grandchild",
                 "TestOuter/b/child sibling",
             ]
+        );
+    }
+
+    #[test]
+    fn header_values_run_before_the_header_declares_t() {
+        let source = r#"package p
+
+func TestOuter(t *testing.T) {
+	if t := t.Run("if init", func(t *testing.T) {}); t {
+		t.Run("hidden", func(t *testing.T) {})
+	}
+	switch t := t.Run("switch init", func(t *testing.T) {}); t {
+	}
+	for t := t.Run("for init", func(t *testing.T) {}); t; {
+		break
+	}
+	t.Run("after", func(t *testing.T) {})
+}
+"#;
+        let names: Vec<String> = find_tests(Lang::Go, source, PythonStyle::Pytest)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["TestOuter", "if init", "switch init", "for init", "after"]
         );
     }
 
