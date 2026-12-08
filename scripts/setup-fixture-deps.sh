@@ -23,12 +23,14 @@ mkdir -p "$deps/node"
 if [ ! -f "$deps/node/package.json" ]; then
   echo '{"private": true}' > "$deps/node/package.json"
 fi
-npm install --silent --no-audit --no-fund --prefix "$deps/node" vitest@5.1.0 jsdom@31.0.1 >/dev/null
+# Each install names every peer it needs. Without --legacy-peer-deps, npm 10.9 can crash
+# resolving vitest's peers ("Cannot read properties of null (reading 'edgesOut')").
+npm install --silent --no-audit --no-fund --legacy-peer-deps --prefix "$deps/node" vitest@5.1.0 vite@8.4.1 jsdom@31.0.1 >/dev/null
 
 mkdir -p "$deps/node-cov"
 if [ ! -f "$deps/node-cov/package.json" ]; then
   echo '{"private": true}' > "$deps/node-cov/package.json"
 fi
-npm install --silent --no-audit --no-fund --prefix "$deps/node-cov" vitest@5.1.0 @vitest/coverage-v8@5.1.0 >/dev/null
+npm install --silent --no-audit --no-fund --legacy-peer-deps --prefix "$deps/node-cov" vitest@5.1.0 vite@8.4.1 @vitest/coverage-v8@5.1.0 >/dev/null
 
 echo "fixture deps ready in $deps"
