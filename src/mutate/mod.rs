@@ -1,6 +1,5 @@
 //! The mutate tier: mutate changed source lines and run the selected tests against each
-//! mutant, one process per mutant, in parallel worktrees. A mutant on a line that coverage
-//! and a sentinel show no changed test runs gets no process.
+//! mutant, one process per mutant, in parallel worktrees.
 
 pub mod agent;
 pub mod operators;
@@ -13,7 +12,6 @@ use std::time::Duration;
 use anyhow::bail;
 
 use crate::check::Context;
-use crate::coverage::{Collected, Executed};
 use crate::deadline::Deadline;
 use crate::detect::{self, glob_set};
 use crate::diff::FileChange;
@@ -76,7 +74,7 @@ pub struct Mutation {
     pub mutants: Vec<Mutant>,
     pub workers: u32,
     pub warnings: Vec<String>,
-    /// Modules checked for loading, by a canary that ran or by coverage showing their code ran.
+    /// Modules whose canary ran.
     pub canaries: usize,
     /// Modules whose canary survived: the selected tests never load them.
     pub unloaded: Vec<String>,
@@ -566,10 +564,10 @@ pub struct Canaries {
     pub ran: usize,
 }
 
-/// Runs a canary in every module of `files` before the deadline. Returns the modules whose
-/// canary survived or did not run. When every module survived its canary, the worktrees do
-/// not load the code; the gate decides that over every runner's modules. A Rust canary is a
-/// compile error, so a build that fails counts as killed.
+/// Runs a canary in every mutated module before the deadline. Returns the modules whose
+/// canary survived or did not run. When every canary survived, the worktrees do not load the
+/// code; the gate decides that over every runner's canaries. A Rust canary is a compile
+/// error, so a build that fails counts as killed.
 pub fn canaries(
     ctx: &Context,
     workers: &[Worktree],
@@ -642,17 +640,15 @@ pub fn canaries(
     })
 }
 
-/// The mutate tier: plans, coverage, canaries, lines no changed test runs, then mutants in
-/// budget order until the deadline.
+/// The mutate tier: plans, canaries, then mutants in budget order until the deadline.
 pub fn run(
     ctx: &Context,
     heads: &[HeadRun],
     head: Worktree,
-    generated: anyhow::Result<Vec<(Mutant, Job)>>,
     extra: Vec<(Mutant, Job)>,
 ) -> anyhow::Result<Mutation> {
     let mut warnings = Vec::new();
-    let mut pairs = generated?;
+    let mut pairs = generate(ctx)?;
     pairs.extend(extra);
     let pairs = operators::budget_order(pairs, |(m, _)| (m.file.clone(), m.line));
     if pairs.is_empty() {
@@ -691,14 +687,6 @@ pub fn run(
             modules.push((job.runner, job.file.clone(), job.original.clone()));
         }
     }
-    let deadline = ctx.deadline();
-    let (executed, coverage_warnings) = coverage(ctx, &worktrees[0], heads, &plans, deadline);
-    warnings.extend(coverage_warnings);
-    // Coverage of code that ran in a module under the head worktree shows what its canary
-    // would: the worktree loads that module.
-    let (loaded, modules): (Vec<_>, Vec<_>) = modules
-        .into_iter()
-        .partition(|(runner, file, _)| executed.get(runner).is_some_and(|e| e.loaded(file)));
     let canaries = canaries(ctx, &worktrees, &plans, &modules)?;
     let unloaded = canaries.unloaded.clone();
     // One warning per module, so a report checked one runner at a time words it the same.
@@ -709,15 +697,11 @@ pub fn run(
     }
 
     // Mutants of a module whose canary did not run keep their not-run outcome.
-    let (mut to_run, mut skipped): (Vec<usize>, Vec<usize>) = (0..pairs.len())
+    let (to_run, skipped): (Vec<usize>, Vec<usize>) = (0..pairs.len())
         .filter(|i| !canaries.not_run.contains(&pairs[*i].1.file))
         .partition(|i| !unloaded.contains(&pairs[*i].1.file));
-    let unreached = unreached(
-        ctx, &worktrees, &plans, &pairs, &to_run, &executed, deadline,
-    );
-    to_run.retain(|i| !unreached.not_executed.contains(i) && !unreached.not_run.contains(i));
-    skipped.extend(unreached.not_executed);
     let jobs: Vec<Job> = to_run.iter().map(|i| pairs[*i].1.clone()).collect();
+    let deadline = ctx.deadline();
     let results = run_jobs(ctx, &worktrees, &plans, &jobs, deadline);
     let mut mutants: Vec<Mutant> = pairs.iter().map(|(m, _)| m.clone()).collect();
     for (i, result) in to_run.iter().zip(results) {
@@ -729,15 +713,15 @@ pub fn run(
     for i in skipped {
         mutants[i].outcome = MutantOutcome::NotExecuted;
     }
-    warnings.extend(follow_up(
+    follow_up(
         ctx,
         &worktrees,
         &plans,
         &pairs,
         &mut mutants,
-        &executed,
         deadline,
-    )?);
+        &mut warnings,
+    )?;
     for (runner, plan) in &plans {
         if matches!(plan.plan, Plan::Nothing) {
             warnings.push(format!(
@@ -750,166 +734,26 @@ pub fn run(
         mutants,
         workers,
         warnings,
-        canaries: canaries.ran + loaded.len(),
+        canaries: canaries.ran,
         unloaded,
     })
 }
 
-/// Mutants that need no run of their own, as indexes into `pairs`.
-#[derive(Debug, Default)]
-struct Unreached {
-    /// Coverage and the file's sentinel run both show that no changed test runs the line.
-    not_executed: Vec<usize>,
-    /// The deadline left no time for the file's sentinel run.
-    not_run: Vec<usize>,
-}
-
-/// The coverage that each runner's head run recorded, read in `head`, the worktree it ran
-/// in, and the warnings for runners whose coverage cannot be read.
-fn coverage(
-    ctx: &Context,
-    head: &Worktree,
-    heads: &[HeadRun],
-    plans: &BTreeMap<usize, RunnerPlan>,
-    deadline: Deadline,
-) -> (BTreeMap<usize, Executed>, Vec<String>) {
-    let mut executed = BTreeMap::new();
-    let mut warnings = Vec::new();
-    for (runner, plan) in plans {
-        if !matches!(plan.plan, Plan::Tests(_)) {
-            continue;
-        }
-        let Some(pending) = heads
-            .iter()
-            .find(|h| h.runner == *runner)
-            .and_then(|h| h.coverage.as_ref())
-        else {
-            continue;
-        };
-        let r = &ctx.runners[*runner];
-        match pending.read(r, &head.path, plan.timeout(), deadline) {
-            Collected::Ready(e) => {
-                executed.insert(*runner, e);
-            }
-            Collected::Missing => {}
-            Collected::Failed(e) => warnings.push(format!(
-                "cannot read the coverage of runner {:?}'s changed tests, so every mutant runs: {e}",
-                r.name()
-            )),
-        }
-    }
-    (executed, warnings)
-}
-
-/// Finds the generated mutants in `candidates` on lines that no head-green changed test
-/// executes. Coverage of the changed tests names the lines, and then one run per file, with
-/// a sentinel on each of its named lines, must stay green and leave no sentinel's marker.
-/// That run catches what coverage misses, such as source text run through `exec`. A mutant
-/// on a line that the data does not measure, or that gets no sentinel, runs as usual.
-fn unreached(
-    ctx: &Context,
-    workers: &[Worktree],
-    plans: &BTreeMap<usize, RunnerPlan>,
-    pairs: &[(Mutant, Job)],
-    candidates: &[usize],
-    executed: &BTreeMap<usize, Executed>,
-    deadline: Deadline,
-) -> Unreached {
-    let mut unreached = Unreached::default();
-    // Lines that coverage shows no changed test runs, per file, with their mutants.
-    let mut lines: BTreeMap<(usize, String), BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
-    for &i in candidates {
-        let (m, job) = &pairs[i];
-        let Some(e) = executed.get(&job.runner) else {
-            continue;
-        };
-        if !eligible(m) {
-            continue;
-        }
-        let offset = operators::edit(&job.original, &job.mutated).0.start;
-        if e.never_ran(&m.file, &job.original, offset, m.line, m.end_line) {
-            lines
-                .entry((job.runner, m.file.clone()))
-                .or_default()
-                .entry(m.line)
-                .or_default()
-                .push(i);
-        }
-    }
-    let mut jobs = Vec::new();
-    let mut probed: Vec<(PathBuf, Vec<usize>)> = Vec::new();
-    for ((runner, file), by_line) in &lines {
-        let original = &pairs[by_line.values().next().expect("a line has a mutant")[0]]
-            .1
-            .original;
-        let Some(lang) = Lang::of(file) else { continue };
-        let wanted: Vec<u32> = by_line.keys().copied().collect();
-        let marker = ctx
-            .session
-            .run_dir
-            .join(&format!("sentinel-{}.ran", jobs.len()));
-        let Some((mutated, got)) = operators::sentinels(lang, original, &wanted, &marker) else {
-            continue;
-        };
-        jobs.push(Job {
-            runner: *runner,
-            file: file.clone(),
-            original: original.clone(),
-            mutated,
-        });
-        probed.push((
-            marker,
-            got.iter().flat_map(|l| by_line[l].clone()).collect(),
-        ));
-    }
-    let results = run_jobs(ctx, workers, plans, &jobs, deadline);
-    for (result, (marker, mutants)) in results.iter().zip(probed) {
-        match result.outcome {
-            // A sentinel that ran shows a probed line runs, even when a test swallowed it.
-            MutantOutcome::Survived if !marker.exists() => unreached.not_executed.extend(mutants),
-            MutantOutcome::NotRun => unreached.not_run.extend(mutants),
-            _ => {}
-        }
-    }
-    unreached
-}
-
-/// The files whose coverage can spare a generated mutant its run, by runner.
-pub fn coverage_files(generated: &[(Mutant, Job)]) -> Vec<(usize, String)> {
-    let mut files: Vec<(usize, String)> = generated
-        .iter()
-        .filter(|(m, _)| eligible(m))
-        .map(|(m, j)| (j.runner, m.file.clone()))
-        .collect();
-    files.sort();
-    files.dedup();
-    files
-}
-
-/// Whether coverage can spare a mutant its run. An agent edit can change code beyond its
-/// lines, and a sentinel probes one line.
-fn eligible(m: &Mutant) -> bool {
-    m.source == MutantSource::Generated && m.end_line == m.line
-}
-
 /// Survivor follow-up. First the sentinel: a raise before the statement that encloses each
 /// surviving line, or inside an `elif` or `else if` condition. If the selected tests still
-/// pass, no green selected test runs that line, and its survivors are not executed. A
-/// sentinel that `executed` shows the changed tests reach needs no run. Then the
+/// pass, no green selected test runs that line, and its survivors are not executed. Then the
 /// other tests: the remaining survivors run against the whole changed test files, and a kill
 /// there is caught by other tests. A survivor whose sentinel or other-tests run the deadline
 /// does not reach is not run: without that run, titer cannot say what kind of survivor it is.
-/// Returns the warnings.
 fn follow_up(
     ctx: &Context,
     workers: &[Worktree],
     plans: &BTreeMap<usize, RunnerPlan>,
     pairs: &[(Mutant, Job)],
     mutants: &mut [Mutant],
-    executed: &BTreeMap<usize, Executed>,
     deadline: Deadline,
-) -> anyhow::Result<Vec<String>> {
-    let mut warnings = Vec::new();
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<()> {
     let survivors = |mutants: &[Mutant]| -> Vec<usize> {
         (0..mutants.len())
             .filter(|i| mutants[*i].outcome == MutantOutcome::Survived)
@@ -939,15 +783,6 @@ fn follow_up(
             .original;
         let Some(lang) = Lang::of(file) else { continue };
         if let Some(mutated) = operators::sentinel(lang, original, *line) {
-            // Coverage of the line where the sentinel lands already says whether it fires.
-            let at = operators::edit(original, &mutated).0.start;
-            let probed = original[..at].matches('\n').count() as u32 + 1;
-            if executed
-                .get(runner)
-                .is_some_and(|e| e.ran(file, original, probed))
-            {
-                continue;
-            }
             jobs.push(Job {
                 runner: *runner,
                 file: file.clone(),
@@ -1061,7 +896,7 @@ fn follow_up(
             _ => {}
         }
     }
-    Ok(warnings)
+    Ok(())
 }
 
 /// Reports a survivor as not run when the deadline cut its follow-up short.
