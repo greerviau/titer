@@ -108,10 +108,25 @@ fn find_subtests(
         // Subtests inside one with a computed name have no static full name either.
         let unnamed_run =
             child.kind() == "call_expression" && method_on(child, t, source) == Some("Run");
-        if !unnamed_run {
+        if !unnamed_run && !shadows(child, t, source) {
             find_subtests(child, t, source, suite, skip, out);
         }
     }
+}
+
+/// A function literal with a parameter named `t`, whose `t.Run` calls belong to some other
+/// test, if the literal runs at all.
+fn shadows(node: Node, t: &str, source: &str) -> bool {
+    node.kind() == "func_literal"
+        && node
+            .child_by_field_name("parameters")
+            .is_some_and(|params| {
+                children(params).into_iter().any(|p| {
+                    let mut cursor = p.walk();
+                    p.children_by_field_name("name", &mut cursor)
+                        .any(|n| text(n, source) == t)
+                })
+            })
 }
 
 /// A `t.Run` call on the test's `t`: the subtest's name, its function literal, and the
@@ -415,11 +430,21 @@ func TestMain(m *testing.M) {}
     }
 
     #[test]
+    fn unrelated_closure_is_not_a_subtest() {
+        let source = "package p\n\nfunc TestOuter(t *testing.T) {\n\thelper := func(t *testing.T) {\n\t\tt.Run(\"other\", func(t *testing.T) {})\n\t}\n\t_ = helper\n}\n";
+        let names: Vec<String> = find_tests(Lang::Go, source, PythonStyle::Pytest)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, vec!["TestOuter"]);
+    }
+
+    #[test]
     fn subtest_names_decode_go_escapes() {
         let source = r#"package p
 
 func TestEscapes(t *testing.T) {
-	t.Run("a\tb \"q\" \\ \x41\101é\U0001F600", func(t *testing.T) {})
+	t.Run("a\tb \"q\" \\ \x41\101\u00e9\U0001F600", func(t *testing.T) {})
 	t.Run(`raw\t`, func(t *testing.T) {})
 	t.Run("bad \q", func(t *testing.T) {})
 	t.Run("not utf-8 \xff", func(t *testing.T) {})
