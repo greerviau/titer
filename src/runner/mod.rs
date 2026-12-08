@@ -207,6 +207,19 @@ pub struct RunRequest<'a> {
     pub scratch: &'a Path,
 }
 
+/// One worktree's long-lived test process for a runner that can rerun in place, so that
+/// each run after the first skips the runner's startup. Only vitest has one; every other
+/// runner starts a process per run.
+#[derive(Default)]
+pub struct Warm {
+    server: Option<vitest::Server>,
+    /// The runner cannot run in place in this worktree, so each run starts its own process.
+    cold: bool,
+    /// Absolute paths of every file written since the first run. The server reloads them
+    /// before each run, since a file restored after a run differs from what it last loaded.
+    edited: Vec<PathBuf>,
+}
+
 /// A runner from `titer.toml` with its adapter.
 #[derive(Debug, Clone)]
 pub struct Runner {
@@ -243,6 +256,29 @@ impl Runner {
         }
     }
 
+    /// Runs the selection like [`Runner::run`], in `warm`'s long-lived process when the
+    /// runner has one, after `edited`, a repo-relative path, was written in the worktree.
+    pub fn run_warm(
+        &self,
+        warm: &mut Warm,
+        req: &RunRequest,
+        edited: &str,
+    ) -> anyhow::Result<TestRun> {
+        match self.config.kind {
+            RunnerKind::Vitest if req.fail_fast && !warm.cold => {
+                vitest::run_warm(self, warm, req, edited)
+            }
+            _ => self.run(req),
+        }
+    }
+
+    /// Starts `warm`'s long-lived process, when the runner has one, without waiting for it.
+    pub fn prestart(&self, warm: &mut Warm, worktree: &Path, scratch: &Path) {
+        if self.config.kind == RunnerKind::Vitest {
+            vitest::prestart(self, warm, worktree, scratch);
+        }
+    }
+
     /// The repo's command, run in the runner's cwd inside the worktree, with `args` appended.
     pub(crate) fn command(&self, worktree: &Path, args: &[String]) -> Command {
         // A relative program with a slash, such as `.venv/bin/python`, is relative to the
@@ -253,10 +289,16 @@ impl Runner {
         } else {
             program.to_path_buf()
         };
+        let mut cmd = self.program(worktree, &program);
+        cmd.args(&self.config.command[1..]).args(args);
+        cmd
+    }
+
+    /// `program` in the runner's cwd inside the worktree, with the environment that every
+    /// test process of this runner gets.
+    pub(crate) fn program(&self, worktree: &Path, program: &Path) -> Command {
         let mut cmd = Command::new(program);
-        cmd.args(&self.config.command[1..])
-            .args(args)
-            .current_dir(self.cwd_in(worktree))
+        cmd.current_dir(self.cwd_in(worktree))
             // Runners must not cache bytecode: a mutant and its original can share a size
             // and an mtime second, and a stale .pyc would run the wrong code.
             .env("PYTHONDONTWRITEBYTECODE", "1")

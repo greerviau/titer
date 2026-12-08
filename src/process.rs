@@ -268,6 +268,110 @@ pub fn output(mut cmd: Command) -> std::io::Result<std::process::Output> {
     result
 }
 
+/// A long-lived child in its own process group that takes request lines on stdin and
+/// answers with lines on stdout. Its stderr goes to a file under `out_dir`. Dropping it
+/// kills the whole group.
+pub struct Server {
+    pid: i32,
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+    stderr_path: PathBuf,
+}
+
+/// What a [`Server`] gave back within a wait.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    Line(String),
+    TimedOut,
+    /// The server closed its stdout, usually because it exited.
+    Closed,
+}
+
+impl Server {
+    pub fn start(mut cmd: Command, out_dir: &Path) -> anyhow::Result<Server> {
+        std::fs::create_dir_all(out_dir)?;
+        let stderr_path = out_dir.join(format!("{}.server.err", unique_stamp()));
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(File::create(&stderr_path)?)
+            .process_group(0);
+        let shown = format!("{:?}", cmd.get_program());
+        let mut child = {
+            let mut state = state();
+            if state.shutting_down {
+                bail!("titer is shutting down");
+            }
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("cannot start {shown}"))?;
+            state.groups.insert(child.id() as i32);
+            child
+        };
+        let pid = child.id() as i32;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if send.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Server {
+            pid,
+            child,
+            stdin,
+            lines,
+            stderr_path,
+        })
+    }
+
+    pub fn send(&mut self, line: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        self.stdin.write_all(line.as_bytes())?;
+        self.stdin.write_all(b"\n")?;
+        self.stdin.flush()
+    }
+
+    /// The next stdout line, waiting at most `timeout`, or forever when it is None.
+    pub fn recv(&self, timeout: Option<Duration>) -> Reply {
+        use std::sync::mpsc::RecvTimeoutError;
+        let line = match timeout {
+            Some(t) => self.lines.recv_timeout(t),
+            None => self
+                .lines
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match line {
+            Ok(line) => Reply::Line(line),
+            Err(RecvTimeoutError::Timeout) => Reply::TimedOut,
+            Err(RecvTimeoutError::Disconnected) => Reply::Closed,
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        kill_group(self.pid, libc::SIGKILL);
+        let _ = self.child.wait();
+        let mut state = state();
+        if state.shutting_down {
+            drop(state);
+            loop {
+                std::thread::park();
+            }
+        }
+        state.groups.remove(&self.pid);
+        drop(state);
+        let _ = std::fs::remove_file(&self.stderr_path);
+    }
+}
+
 /// True while a process with this pid exists.
 pub fn pid_alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks for existence and permission.
@@ -314,6 +418,45 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!pid_alive(grandchild), "grandchild {grandchild} survived");
+    }
+
+    #[test]
+    fn a_server_answers_lines_and_its_group_dies_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pids");
+        let script = format!(
+            "sleep 300 & echo $! > {}; while read line; do echo \"got $line\"; done",
+            pidfile.display()
+        );
+        let mut server = Server::start(sh(&script), dir.path()).unwrap();
+        server.send("one").unwrap();
+        assert_eq!(
+            server.recv(Some(Duration::from_secs(5))),
+            Reply::Line("got one".into())
+        );
+        assert_eq!(
+            server.recv(Some(Duration::from_millis(50))),
+            Reply::TimedOut
+        );
+        let child: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        drop(server);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_alive(child) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_alive(child), "child {child} survived");
+    }
+
+    #[test]
+    fn a_server_that_exits_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(sh("echo bye"), dir.path()).unwrap();
+        assert_eq!(server.recv(None), Reply::Line("bye".into()));
+        assert_eq!(server.recv(Some(Duration::from_secs(5))), Reply::Closed);
     }
 
     #[test]

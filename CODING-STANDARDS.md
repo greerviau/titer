@@ -11,7 +11,7 @@ These rules apply to every change in this repo, in addition to `GLOSSARY.md`.
 ## Results
 
 - Never report a kill or a survivor for a run that executed zero tests or only skipped tests. Report no result.
-- Run tests through the repo's own command and the runner's native selection flags. Never use a custom loader.
+- Run tests through the repo's own command and the runner's native selection flags, or through the runner's own API with that command's arguments. Never use a custom loader.
 - Add a field to the report only with a schema update: regenerate `schema/report.schema.json` with `cargo run -- schema > schema/report.schema.json`.
 
 ## Code

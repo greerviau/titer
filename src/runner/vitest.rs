@@ -6,6 +6,7 @@
 //! count. vitest also runs an `it.skip` that is selected by line, so test detection marks
 //! static skips on the [`TestCase`](super::TestCase).
 
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,10 @@ use serde_json::Value;
 
 use super::{
     Failure, FailureKind, FileError, RunRequest, Runner, Selection, Status, TestOutcome, TestRun,
-    cwd_relative, output_tail, same_file,
+    Warm, cwd_relative, output_tail, same_file,
 };
+use crate::deadline::Limit;
+use crate::process::{self, Reply, RunOutput};
 
 /// `path:line`, with `path` relative to the runner's cwd.
 pub fn test_id(rel: &str, line: u32) -> String {
@@ -23,6 +26,52 @@ pub fn test_id(rel: &str, line: u32) -> String {
 }
 
 pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
+    run_with(runner, req, Instant::now(), |report, selectors, spent| {
+        exec_process(runner, req, report, selectors, spent)
+    })
+}
+
+/// One `vitest run` process for one attempt of the request.
+fn exec_process(
+    runner: &Runner,
+    req: &RunRequest,
+    report: &Path,
+    selectors: &[String],
+    spent: Duration,
+) -> anyhow::Result<RunOutput> {
+    let mut args = run_flags(runner, req.worktree, req.fail_fast);
+    args.push(format!("--outputFile={}", report.display()));
+    args.extend(selectors.iter().cloned());
+    let cmd = runner.command(req.worktree, &args);
+    runner.exec(cmd, req, spent)
+}
+
+/// The flags of every run: the JSON report with test locations, no coverage, and no failure
+/// for a selection without tests.
+fn run_flags(runner: &Runner, worktree: &Path, fail_fast: bool) -> Vec<String> {
+    let mut args = vec![
+        "--reporter=json".to_string(),
+        "--includeTaskLocation".to_string(),
+        "--coverage.enabled=false".to_string(),
+        "--passWithNoTests".to_string(),
+    ];
+    if fail_fast {
+        args.push("--bail=1".to_string());
+    }
+    // vitest's result cache and module cache live in node_modules, which is linked from
+    // the user's checkout and shared by every worker.
+    args.extend(cache_flags(runner, worktree));
+    args
+}
+
+/// Runs the request, with `exec` running each attempt: it gets the report path, the
+/// selectors, and the time the request has spent since `started`.
+fn run_with(
+    runner: &Runner,
+    req: &RunRequest,
+    started: Instant,
+    mut exec: impl FnMut(&Path, &[String], Duration) -> anyhow::Result<RunOutput>,
+) -> anyhow::Result<TestRun> {
     let mut selectors: Vec<String> = match req.selection {
         Selection::Tests(cases) => cases.iter().map(|c| c.id.clone()).collect(),
         Selection::Files(files) => files
@@ -38,26 +87,10 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
     };
     let mut attempt = 0;
     // Parsing between attempts counts against the timeout too.
-    let started = Instant::now();
     loop {
         attempt += 1;
         let report = req.scratch.join(format!("vitest-{}.json", unique()));
-        let mut args = vec![
-            "--reporter=json".to_string(),
-            format!("--outputFile={}", report.display()),
-            "--includeTaskLocation".to_string(),
-            "--coverage.enabled=false".to_string(),
-            "--passWithNoTests".to_string(),
-        ];
-        if req.fail_fast {
-            args.push("--bail=1".to_string());
-        }
-        // vitest's result cache and module cache live in node_modules, which is linked from
-        // the user's checkout and shared by every worker.
-        args.extend(cache_flags(runner, req.worktree));
-        args.extend(selectors.iter().cloned());
-        let cmd = runner.command(req.worktree, &args);
-        let out = runner.exec(cmd, req, started.elapsed())?;
+        let out = exec(&report, &selectors, started.elapsed())?;
         let spent = started.elapsed();
         let json = std::fs::read_to_string(&report).unwrap_or_default();
         let _ = std::fs::remove_file(&report);
@@ -143,11 +176,244 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
     }
 }
 
+/// Starts `warm`'s vitest without waiting for it, so that its startup overlaps other work.
+pub fn prestart(runner: &Runner, warm: &mut Warm, worktree: &Path, scratch: &Path) {
+    if warm.server.is_none() && !warm.cold {
+        warm.server = Server::spawn(runner, worktree, scratch);
+        warm.cold = warm.server.is_none();
+    }
+}
+
+/// Runs the request in `warm`'s vitest, starting it first when needed. A runner that the
+/// warm vitest does not cover turns `warm` cold and runs its own process; an attempt whose
+/// warm vitest exits mid-run runs its own process too. A warm vitest that times out is
+/// killed, and the next run starts a new one.
+pub fn run_warm(
+    runner: &Runner,
+    warm: &mut Warm,
+    req: &RunRequest,
+    edited: &str,
+) -> anyhow::Result<TestRun> {
+    let started = Instant::now();
+    let path = req.worktree.join(edited);
+    let real = path.canonicalize().ok();
+    for p in std::iter::once(path).chain(real) {
+        if !warm.edited.contains(&p) {
+            warm.edited.push(p);
+        }
+    }
+    prestart(runner, warm, req.worktree, req.scratch);
+    if let Some(server) = warm.server.as_mut() {
+        let limit = req.deadline.limit(req.timeout);
+        match server.wait_ready(limit) {
+            Readiness::Ready => {}
+            Readiness::PastDeadline => {
+                return Ok(empty_run(&timed_out(limit, started), started.elapsed()));
+            }
+            Readiness::Unsupported => {
+                warm.server = None;
+                warm.cold = true;
+            }
+        }
+    }
+    if warm.cold {
+        return run(runner, req);
+    }
+    // vitest loads its config only at startup, so a config that imports an edited file
+    // needs a new process for every run.
+    let loads_edited = warm
+        .server
+        .as_ref()
+        .is_some_and(|server| warm.edited.iter().any(|e| server.config_deps.contains(e)));
+    if loads_edited {
+        warm.server = None;
+        warm.cold = true;
+        return run(runner, req);
+    }
+    run_with(runner, req, started, |report, selectors, spent| {
+        let limit = req
+            .deadline
+            .limit(req.timeout.map(|t| t.saturating_sub(spent)));
+        if limit.at_deadline && limit.timeout.is_some_and(|t| t.is_zero()) {
+            return Ok(timed_out(limit, Instant::now()));
+        }
+        let Some(server) = warm.server.as_mut() else {
+            return exec_process(runner, req, report, selectors, spent);
+        };
+        match server.run(report, selectors, &warm.edited, limit) {
+            Some(out) => {
+                if out.timed_out {
+                    warm.server = None;
+                }
+                Ok(out)
+            }
+            None => {
+                warm.server = None;
+                exec_process(runner, req, report, selectors, spent)
+            }
+        }
+    })
+}
+
+/// The output of a run that `limit` stopped.
+fn timed_out(limit: Limit, started: Instant) -> RunOutput {
+    RunOutput {
+        exit_code: None,
+        signal: None,
+        timed_out: true,
+        past_deadline: limit.at_deadline,
+        duration: started.elapsed(),
+        max_rss_bytes: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
+/// The script that keeps vitest up between runs. It drives vitest through its own node API
+/// with the arguments of the repo's command.
+const SERVER_SCRIPT: &str = include_str!("vitest_server.mjs");
+
+/// A vitest that stays up in one worktree and runs one selection per request.
+pub struct Server {
+    process: process::Server,
+    /// Starts each reply line, so that output the tests print cannot pass for one.
+    tag: String,
+    /// The config files and the files they import, as absolute paths.
+    config_deps: Vec<PathBuf>,
+    ready: bool,
+}
+
+enum Readiness {
+    Ready,
+    /// The command, the vitest version, or the config does not allow runs in place, or
+    /// vitest did not start within the run's own timeout.
+    Unsupported,
+    PastDeadline,
+}
+
+impl Server {
+    /// Starts the server process. None when the command cannot run a warm vitest.
+    fn spawn(runner: &Runner, worktree: &Path, scratch: &Path) -> Option<Server> {
+        let argv = server_argv(&runner.config.command)?;
+        std::fs::create_dir_all(scratch).ok()?;
+        let script = scratch.join("titer-vitest-server.mjs");
+        std::fs::write(&script, SERVER_SCRIPT).ok()?;
+        let tag = format!("@titer-{}-{}@", std::process::id(), unique());
+        let mut cmd = runner.program(worktree, Path::new("node"));
+        cmd.arg(&script)
+            .arg(&tag)
+            .args(argv)
+            .args(run_flags(runner, worktree, true));
+        let process = process::Server::start(cmd, scratch).ok()?;
+        Some(Server {
+            process,
+            tag,
+            config_deps: Vec::new(),
+            ready: false,
+        })
+    }
+
+    fn wait_ready(&mut self, limit: Limit) -> Readiness {
+        let waited = Instant::now();
+        while !self.ready {
+            let left = limit.timeout.map(|t| t.saturating_sub(waited.elapsed()));
+            match self.process.recv(left) {
+                Reply::Line(line) => match self.reply(&line) {
+                    Some(reply) if reply["ready"] == true => {
+                        self.config_deps = reply["deps"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|d| d.as_str().map(PathBuf::from))
+                            .collect();
+                        self.ready = true;
+                    }
+                    Some(_) => return Readiness::Unsupported,
+                    None => {}
+                },
+                Reply::TimedOut if limit.at_deadline => return Readiness::PastDeadline,
+                Reply::TimedOut | Reply::Closed => return Readiness::Unsupported,
+            }
+        }
+        Readiness::Ready
+    }
+
+    fn reply(&self, line: &str) -> Option<serde_json::Value> {
+        serde_json::from_str(line.strip_prefix(&self.tag)?).ok()
+    }
+
+    /// Runs `selectors` after reloading `edited`, and writes the JSON report to `report`.
+    /// None when the server exited before it answered.
+    fn run(
+        &mut self,
+        report: &Path,
+        selectors: &[String],
+        edited: &[PathBuf],
+        limit: Limit,
+    ) -> Option<RunOutput> {
+        let started = Instant::now();
+        let request = serde_json::json!({
+            "filters": selectors,
+            "output": report,
+            "invalidate": edited,
+        });
+        self.process.send(&request.to_string()).ok()?;
+        let mut stdout = String::new();
+        loop {
+            let left = limit.timeout.map(|t| t.saturating_sub(started.elapsed()));
+            match self.process.recv(left) {
+                Reply::Line(line) => match self.reply(&line) {
+                    Some(reply) => {
+                        stdout.push_str(reply["log"].as_str().unwrap_or_default());
+                        return Some(RunOutput {
+                            exit_code: reply["exit"].as_i64().map(|c| c as i32),
+                            signal: None,
+                            timed_out: false,
+                            past_deadline: false,
+                            duration: started.elapsed(),
+                            max_rss_bytes: 0,
+                            stdout,
+                            stderr: String::new(),
+                        });
+                    }
+                    None => {
+                        stdout.push_str(&line);
+                        stdout.push('\n');
+                    }
+                },
+                Reply::TimedOut => return Some(timed_out(limit, started)),
+                Reply::Closed => return None,
+            }
+        }
+    }
+}
+
+/// The server's vitest arguments: the repo's command from its `vitest` program on, which
+/// must run `vitest run`. None for a command that does not name vitest, such as a package
+/// script, since only vitest's own arguments can configure the server.
+fn server_argv(command: &[String]) -> Option<Vec<String>> {
+    let at = command.iter().position(|part| {
+        matches!(
+            Path::new(part).file_name().and_then(|n| n.to_str()),
+            Some("vitest" | "vitest.mjs")
+        )
+    })?;
+    let rest = &command[at + 1..];
+    if rest.first().map(String::as_str) != Some("run") {
+        return None;
+    }
+    Some(
+        std::iter::once("vitest".to_string())
+            .chain(rest.iter().cloned())
+            .collect(),
+    )
+}
+
 /// Flags that keep vitest's on-disk caches out of the `node_modules` that the worktree links
 /// from the user's checkout and shares with every worker. The result cache goes off, and the
 /// module cache moves into the worktree, so each worker keeps its own. Older versions reject
 /// flags they do not know, so the runner's `--help` decides which flags apply.
-fn cache_flags(runner: &Runner, worktree: &std::path::Path) -> Vec<String> {
+fn cache_flags(runner: &Runner, worktree: &Path) -> Vec<String> {
     use std::collections::HashMap;
     use std::sync::Mutex;
     static KNOWN: LazyLock<Mutex<HashMap<String, (bool, bool)>>> = LazyLock::new(Default::default);
@@ -182,7 +448,7 @@ fn cache_flags(runner: &Runner, worktree: &std::path::Path) -> Vec<String> {
     flags
 }
 
-fn empty_run(out: &crate::process::RunOutput, spent: Duration) -> TestRun {
+fn empty_run(out: &RunOutput, spent: Duration) -> TestRun {
     TestRun {
         outcomes: Vec::new(),
         file_errors: Vec::new(),
@@ -384,6 +650,31 @@ mod tests {
         assert_eq!(f.kind, FailureKind::Exception);
         assert_eq!(f.exception_type, None);
         assert!(f.message.starts_with("Cannot find module"));
+    }
+
+    #[test]
+    fn the_server_takes_the_arguments_after_vitest_run() {
+        let argv = |c: &[&str]| server_argv(&c.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            argv(&["node_modules/.bin/vitest", "run", "--config", "v.ts"]),
+            Some(vec![
+                "vitest".into(),
+                "run".into(),
+                "--config".into(),
+                "v.ts".into()
+            ])
+        );
+        assert_eq!(
+            argv(&["npx", "--no-install", "vitest", "run"]),
+            Some(vec!["vitest".into(), "run".into()])
+        );
+        assert_eq!(
+            argv(&["node", "node_modules/vitest/vitest.mjs", "run"]),
+            Some(vec!["vitest".into(), "run".into()])
+        );
+        assert_eq!(argv(&["npm", "test", "--"]), None);
+        assert_eq!(argv(&["vitest", "watch"]), None);
+        assert_eq!(argv(&["vitest"]), None);
     }
 
     #[test]

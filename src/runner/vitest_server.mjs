@@ -1,0 +1,102 @@
+// titer's warm vitest: one vitest instance, created through vitest's own node API from the
+// repo's command-line arguments, that runs one selection per request line on stdin.
+//
+// argv: TAG VITEST_ARGS...  (VITEST_ARGS start with "vitest", as parseCLI expects)
+// Request: {"filters": [...], "output": "/abs/report.json", "invalidate": ["/abs/file", ...]}
+// Each reply is one stdout line that starts with TAG and holds JSON. The first reply is
+// {"ready": true, "deps": [config files]} or {"ready": false, "reason": "..."}; each request gets
+// {"exit": CODE, "log": "..."}, where log is what vitest printed during the run.
+import { Writable } from "node:stream";
+import { createRequire } from "node:module";
+import { createInterface } from "node:readline";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [tag, ...argv] = process.argv.slice(2);
+const reply = (value) => process.stdout.write(`${tag}${JSON.stringify(value)}\n`);
+
+let log = "";
+const sink = () =>
+  new Writable({
+    write(chunk, _encoding, done) {
+      log += chunk.toString();
+      done();
+    },
+  });
+
+function unsupported(reason) {
+  reply({ ready: false, reason });
+  process.exit(0);
+}
+
+let api;
+try {
+  const entry = createRequire(join(process.cwd(), "noop.js")).resolve("vitest/node");
+  api = await import(pathToFileURL(entry).href);
+} catch (error) {
+  unsupported(`cannot load vitest/node: ${error?.message ?? error}`);
+}
+if (typeof api.createVitest !== "function" || typeof api.parseCLI !== "function") {
+  unsupported("vitest/node has no createVitest or parseCLI");
+}
+
+const { filter, options } = api.parseCLI(argv);
+if (options.watch || !options.run) unsupported("the command does not run `vitest run`");
+let vitest;
+try {
+  vitest = await api.createVitest("test", { ...options, watch: false }, {}, {
+    stdout: sink(),
+    stderr: sink(),
+  });
+} catch (error) {
+  unsupported(`vitest did not start: ${error?.message ?? error}`);
+}
+const missing = [
+  "standalone",
+  "getRelevantTestSpecifications",
+  "runTestSpecifications",
+  "invalidateFile",
+].filter((name) => typeof vitest[name] !== "function");
+if (missing.length) unsupported(`vitest has no ${missing.join(", ")}`);
+// A worker that outlives a run keeps the modules it loaded, and a global setup runs once
+// per vitest, so neither would see the next mutant.
+const stale = vitest.projects.find(
+  (p) =>
+    p.config.isolate === false ||
+    p.config.globalSetup?.length ||
+    p.config.browser?.enabled ||
+    p.config.typecheck?.enabled,
+);
+if (stale) {
+  unsupported("a project shares workers or a global setup between runs, runs in a browser, or typechecks");
+}
+await vitest.standalone();
+log = "";
+// The config and the files it imports load once, at startup.
+const deps = vitest.projects.flatMap((p) => [
+  ...(p.vite?.config?.configFile ? [p.vite.config.configFile] : []),
+  ...(p.vite?.config?.configFileDependencies ?? []),
+]);
+reply({ ready: true, deps });
+
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const request = JSON.parse(line);
+  log = "";
+  process.exitCode = 0;
+  for (const file of request.invalidate) {
+    vitest.invalidateFile(file);
+    vitest.watcher?.invalidates?.add(file);
+  }
+  vitest.config.outputFile = request.output;
+  try {
+    const specs = await vitest.getRelevantTestSpecifications([...filter, ...request.filters]);
+    if (specs.length) await vitest.runTestSpecifications(specs, false);
+  } catch (error) {
+    process.exitCode = 1;
+    vitest.logger.printError(error, { verbose: false });
+  }
+  reply({ exit: process.exitCode ?? 0, log });
+}
+await vitest.close();
+process.exit(0);

@@ -1,5 +1,6 @@
 //! The mutate tier: mutate changed source lines and run the selected tests against each
-//! mutant, one process per mutant, in parallel worktrees.
+//! mutant in parallel worktrees. vitest runs each worktree's mutants in one long-lived
+//! process; every other runner starts a process per mutant.
 
 pub mod agent;
 pub mod operators;
@@ -18,7 +19,7 @@ use crate::diff::FileChange;
 use crate::lang::Lang;
 use crate::prove::HeadRun;
 use crate::report::{Mutant, MutantOutcome, MutantSource};
-use crate::runner::{CaseResult, RunRequest, Runner, Selection, Status, TestCase, TestRun};
+use crate::runner::{CaseResult, RunRequest, Runner, Selection, Status, TestCase, TestRun, Warm};
 use crate::session::Session;
 use crate::worktree::Worktree;
 
@@ -47,6 +48,22 @@ pub struct RunnerPlan {
 impl RunnerPlan {
     pub fn timeout(&self) -> Duration {
         self.head_duration * 3 + Duration::from_secs(10)
+    }
+}
+
+/// A worktree that runs mutants, with the test processes it keeps up between them.
+pub struct Worker {
+    pub worktree: Worktree,
+    /// Per runner.
+    warm: Mutex<BTreeMap<usize, Warm>>,
+}
+
+impl Worker {
+    pub fn new(worktree: Worktree) -> Worker {
+        Worker {
+            worktree,
+            warm: Mutex::new(BTreeMap::new()),
+        }
     }
 }
 
@@ -336,7 +353,7 @@ pub fn available_memory() -> Option<u64> {
 /// killed job is `NotRun`.
 pub fn run_jobs(
     ctx: &Context,
-    workers: &[Worktree],
+    workers: &[Worker],
     plans: &BTreeMap<usize, RunnerPlan>,
     jobs: &[Job],
     deadline: Deadline,
@@ -346,8 +363,9 @@ pub fn run_jobs(
     // Total duration and count of finished runs, per runner.
     let observed: Mutex<BTreeMap<usize, (Duration, u32)>> = Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| {
-        for worktree in workers {
+        for worker in workers {
             scope.spawn(|| {
+                let mut warm = worker.warm.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     let Some(i) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
                     else {
@@ -359,7 +377,8 @@ pub fn run_jobs(
                     // the longer of the head run and the mean mutant run so far.
                     let expected = plan.head_duration.max(mean(&observed, job.runner));
                     let (result, healthy) = if deadline.fits(expected) {
-                        run_job(ctx, worktree, plan, job, deadline)
+                        let warm = warm.entry(job.runner).or_default();
+                        run_job(ctx, &worker.worktree, warm, plan, job, deadline)
                     } else {
                         let skipped = JobResult {
                             outcome: MutantOutcome::NotRun,
@@ -412,6 +431,7 @@ fn mean(observed: &Mutex<BTreeMap<usize, (Duration, u32)>>, runner: usize) -> Du
 fn run_job(
     ctx: &Context,
     worktree: &Worktree,
+    warm: &mut Warm,
     plan: &RunnerPlan,
     job: &Job,
     deadline: Deadline,
@@ -435,17 +455,18 @@ fn run_job(
         let restored = worktree.restore(&job.file, job.original.as_bytes()).is_ok();
         return (error_result(e), restored);
     }
-    let run = runner.run(&RunRequest {
-        worktree: &worktree.path,
-        selection,
-        fail_fast: true,
-        timeout: Some(plan.timeout()),
-        deadline,
-        scratch: &ctx
-            .session
-            .run_dir
-            .join(&format!("logs-{}", worktree_name(worktree))),
-    });
+    let run = runner.run_warm(
+        warm,
+        &RunRequest {
+            worktree: &worktree.path,
+            selection,
+            fail_fast: true,
+            timeout: Some(plan.timeout()),
+            deadline,
+            scratch: &scratch(ctx, worktree),
+        },
+        &job.file,
+    );
     if let Err(e) = worktree.restore(&job.file, job.original.as_bytes()) {
         let mut result = error_result(e.context("cannot restore the mutated file"));
         if run.as_ref().is_ok_and(|r| r.past_deadline) {
@@ -468,12 +489,14 @@ fn run_job(
     (result, true)
 }
 
-fn worktree_name(worktree: &Worktree) -> String {
-    worktree
+/// Where a worktree's runs write their output.
+fn scratch(ctx: &Context, worktree: &Worktree) -> PathBuf {
+    let name = worktree
         .path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    ctx.session.run_dir.join(&format!("logs-{name}"))
 }
 
 fn error_result(e: anyhow::Error) -> JobResult {
@@ -570,7 +593,7 @@ pub struct Canaries {
 /// error, so a build that fails counts as killed.
 pub fn canaries(
     ctx: &Context,
-    workers: &[Worktree],
+    workers: &[Worker],
     plans: &BTreeMap<usize, RunnerPlan>,
     files: &[(usize, String, String)],
 ) -> anyhow::Result<Canaries> {
@@ -680,6 +703,20 @@ pub fn run(
         workers as usize - 1,
         &ctx.session.config.runners,
     )?);
+    let worktrees: Vec<Worker> = worktrees.into_iter().map(Worker::new).collect();
+    // Long-lived test processes start now, so that their startup overlaps the canaries.
+    for worker in &worktrees {
+        let mut warm = worker.warm.lock().unwrap_or_else(|e| e.into_inner());
+        for (runner, plan) in &plans {
+            if !matches!(plan.plan, Plan::Nothing) {
+                ctx.runners[*runner].prestart(
+                    warm.entry(*runner).or_default(),
+                    &worker.worktree.path,
+                    &scratch(ctx, &worker.worktree),
+                );
+            }
+        }
+    }
 
     let mut modules: Vec<(usize, String, String)> = Vec::new();
     for (_, job) in &pairs {
@@ -747,7 +784,7 @@ pub fn run(
 /// does not reach is not run: without that run, titer cannot say what kind of survivor it is.
 fn follow_up(
     ctx: &Context,
-    workers: &[Worktree],
+    workers: &[Worker],
     plans: &BTreeMap<usize, RunnerPlan>,
     pairs: &[(Mutant, Job)],
     mutants: &mut [Mutant],
@@ -846,7 +883,7 @@ fn follow_up(
         }
         let r = &ctx.runners[*runner];
         let head = r.run(&RunRequest {
-            worktree: &workers[0].path,
+            worktree: &workers[0].worktree.path,
             selection: Selection::Files(&files),
             fail_fast: false,
             timeout: Some(plan.timeout()),

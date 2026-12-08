@@ -2,7 +2,9 @@ mod common;
 
 use common::{Fixture, fixture_node_modules};
 use titer::config::Config;
-use titer::runner::{CaseResult, FailureKind, RunRequest, Runner, Selection, TestCase, TestRun};
+use titer::runner::{
+    CaseResult, FailureKind, RunRequest, Runner, Selection, TestCase, TestRun, Warm,
+};
 
 const MATH: &str = r#"export function add(a: number, b: number): number {
   return a + b;
@@ -296,4 +298,153 @@ fn an_unhandled_error_outside_tests_fails_the_selected_file() {
         run.file_errors[0].failure.message.contains("unhandled"),
         "{run:?}"
     );
+}
+
+fn run_warm(
+    repo: &Fixture,
+    runner: &Runner,
+    warm: &mut Warm,
+    selection: Selection,
+    timeout: Option<std::time::Duration>,
+) -> TestRun {
+    let scratch = repo.scratch().join("warm");
+    runner
+        .run_warm(
+            warm,
+            &RunRequest {
+                worktree: repo.path(),
+                selection,
+                fail_fast: true,
+                timeout,
+                deadline: titer::deadline::Deadline::NONE,
+                scratch: &scratch,
+            },
+            "web/src/math.ts",
+        )
+        .unwrap()
+}
+
+fn statuses(run: &TestRun, cases: &[TestCase]) -> Vec<CaseResult> {
+    cases.iter().map(|c| run.result_for(c, "web")).collect()
+}
+
+#[test]
+fn a_warm_vitest_sees_each_edit_and_matches_a_fresh_process() {
+    let repo = fixture();
+    let runner = runner();
+    let cases = vec![
+        case(&runner, FILE, &["outer", "inner"], "works", 6),
+        case(&runner, FILE, &["outer"], "works", 13),
+    ];
+    let mut warm = Warm::default();
+
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let first = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    assert_eq!(statuses(&first, &cases), statuses(&fresh, &cases));
+    assert_eq!(
+        statuses(&first, &cases),
+        [CaseResult::Passed, CaseResult::Passed],
+        "{first:?}"
+    );
+
+    repo.write("web/src/math.ts", &MATH.replace("a + b", "a - b"));
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let mutated = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    assert!(
+        matches!(statuses(&mutated, &cases)[0], CaseResult::Failed(_)),
+        "{mutated:?}"
+    );
+    assert_eq!(statuses(&mutated, &cases), statuses(&fresh, &cases));
+
+    // A file restored after a run is reloaded too, though the next run names no edit.
+    repo.write("web/src/math.ts", MATH);
+    let restored = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    assert_eq!(
+        statuses(&restored, &cases),
+        [CaseResult::Passed, CaseResult::Passed],
+        "{restored:?}"
+    );
+
+    // A file error and a missing file come back as from a fresh process.
+    let broken = [
+        case(&runner, "web/src/broken.test.ts", &[], "b", 4),
+        case(&runner, "web/src/missing.test.ts", &[], "m", 1),
+    ];
+    let fresh = run(&repo, &runner, Selection::Tests(&broken), true);
+    let warm_run = run_warm(&repo, &runner, &mut warm, Selection::Tests(&broken), None);
+    assert_eq!(statuses(&warm_run, &broken), statuses(&fresh, &broken));
+    assert!(
+        matches!(statuses(&warm_run, &broken)[0], CaseResult::Failed(_)),
+        "{warm_run:?}"
+    );
+}
+
+#[test]
+fn a_warm_vitest_that_hangs_times_out_and_the_next_run_gets_a_new_one() {
+    let repo = fixture();
+    let runner = runner();
+    let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
+    let mut warm = Warm::default();
+    let timeout = Some(std::time::Duration::from_secs(5));
+    assert!(run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), timeout).executed() == 1);
+
+    repo.write(
+        "web/src/math.ts",
+        &MATH.replace("return a + b;", "while (true) {}"),
+    );
+    let started = std::time::Instant::now();
+    let hung = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), timeout);
+    assert!(hung.timed_out && !hung.past_deadline, "{hung:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+    repo.write("web/src/math.ts", MATH);
+    let after = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), timeout);
+    assert_eq!(statuses(&after, &cases), [CaseResult::Passed], "{after:?}");
+}
+
+#[test]
+fn a_run_that_kills_the_warm_vitest_reruns_in_its_own_process() {
+    let repo = fixture();
+    let runner = runner();
+    let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
+    let mut warm = Warm::default();
+    run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+
+    // The test worker kills the vitest that started it, warm or not.
+    repo.write(
+        "web/src/math.ts",
+        &MATH.replace(
+            "return a + b;",
+            "process.kill(process.ppid, \"SIGKILL\");\n  return a + b;",
+        ),
+    );
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let killed = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    assert_eq!(statuses(&killed, &cases), statuses(&fresh, &cases));
+    assert_eq!(killed.executed(), 0, "{killed:?}");
+
+    repo.write("web/src/math.ts", MATH);
+    let after = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    assert_eq!(statuses(&after, &cases), [CaseResult::Passed], "{after:?}");
+}
+
+#[test]
+fn a_command_that_does_not_name_vitest_runs_a_process_per_run() {
+    let repo = fixture();
+    repo.write(
+        "web/package.json",
+        &format!(
+            "{{\"type\": \"module\", \"scripts\": {{\"test\": \"{} run\"}}}}\n",
+            fixture_node_modules().join(".bin/vitest").display()
+        ),
+    );
+    let toml =
+        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"npm\", \"test\", \"--\"]\n";
+    let runner = Runner::new(Config::parse(toml).unwrap().runners.remove(0));
+    let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
+    let mut warm = Warm::default();
+
+    let first = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+
+    assert_eq!(statuses(&first, &cases), [CaseResult::Passed], "{first:?}");
 }

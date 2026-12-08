@@ -549,3 +549,169 @@ fn the_budget_kills_a_running_mutant_and_its_follow_up() {
     assert!(total > 7_500, "the hanging mutant never ran: {total} ms");
     assert!(repo.leftover_tmp().is_empty(), "{:?}", repo.leftover_tmp());
 }
+
+/// A vitest repo on branch `fix`, with `files` committed as base.
+fn vitest_repo(budget: &str, files: &[(&str, &str)]) -> Fixture {
+    let repo = Fixture::new();
+    repo.write(".gitignore", "node_modules\n")
+        .write(
+            "titer.toml",
+            &format!(
+                "[[runner]]\nkind = \"vitest\"\ncommand = [\"npx\", \"--no-install\", \"vitest\", \"run\"]\n\n[mutate]\nbudget = \"{budget}\"\n"
+            ),
+        )
+        .write("package.json", "{\n  \"type\": \"module\"\n}\n");
+    for (path, text) in files {
+        repo.write(path, text);
+    }
+    std::os::unix::fs::symlink(fixture_node_modules(), repo.path().join("node_modules")).unwrap();
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo
+}
+
+const TS_LABEL_BASE: &str = "export function label(x: number): string {\n  if (x < 0) {\n    return \"neg\";\n  }\n  return \"pos\";\n}\n\nexport function shout(s: string): string {\n  return s.toUpperCase();\n}\n";
+const TS_LABEL_HEAD: &str = "export function label(x: number): string {\n  if (x <= -1) {\n    return \"neg\";\n  }\n  return \"pos\";\n}\n\nexport function shout(s: string): string {\n  return s.toUpperCase() + \"!\";\n}\n";
+const TS_LABEL_TEST_BASE: &str = "import { it, expect } from \"vitest\";\nimport { label } from \"./label\";\nimport { pause } from \"./pause\";\nimport { guard } from \"./guard\";\n\nit(\"minus one is neg\", () => {\n  expect(label(-1)).toBe(\"neg\");\n});\n";
+const TS_PAUSE_BASE: &str = "export function pause(x: number): number {\n  return x;\n}\n";
+// Negating either condition hangs the test worker or kills the vitest that started it.
+const TS_PAUSE_HEAD: &str = "export function pause(x: number): number {\n  if (x < 0) {\n    while (true) {}\n  }\n  return x;\n}\n";
+const TS_GUARD_BASE: &str = "export function guard(x: number): number {\n  return x;\n}\n";
+const TS_GUARD_HEAD: &str = "export function guard(x: number): number {\n  if (x > 100) {\n    process.kill(process.ppid, \"SIGKILL\");\n  }\n  return x;\n}\n";
+
+#[test]
+fn vitest_mutants_get_every_outcome_and_one_bad_mutant_spares_the_rest() {
+    let repo = vitest_repo(
+        "300s",
+        &[
+            ("src/label.ts", TS_LABEL_BASE),
+            ("src/pause.ts", TS_PAUSE_BASE),
+            ("src/guard.ts", TS_GUARD_BASE),
+            ("src/unused.ts", "export const unused = (x: number) => x;\n"),
+            ("src/label.test.ts", TS_LABEL_TEST_BASE),
+        ],
+    );
+    repo.write("src/label.ts", TS_LABEL_HEAD)
+        .write("src/pause.ts", TS_PAUSE_HEAD)
+        .write("src/guard.ts", TS_GUARD_HEAD)
+        .write("src/unused.ts", "export const unused = (x: number) => x + 1;\n")
+        .write(
+            "src/label.test.ts",
+            &format!(
+                "{TS_LABEL_TEST_BASE}\nit(\"minus five is neg\", () => {{\n  expect(label(-5)).toBe(\"neg\");\n  expect(pause(1)).toBe(1);\n  expect(guard(1)).toBe(1);\n}});\n"
+            ),
+        );
+
+    // One worker, so every mutant after the hang and the crash runs in the same worktree.
+    let output = repo.titer(&["check", "--json", "--only", "mutate", "--workers", "1"]);
+
+    let report = stdout_json(&output);
+    assert_schema_valid(&report);
+    let got: Vec<(String, u64, String, String)> = report["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["file"].as_str().unwrap().to_string(),
+                m["line"].as_u64().unwrap(),
+                m["operator"].as_str().unwrap().to_string(),
+                m["outcome"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let outcome = |file: &str, line: u64, op: &str| -> &str {
+        &got.iter()
+            .find(|g| g.0 == file && g.1 == line && g.2 == op)
+            .unwrap_or_else(|| panic!("no {op} on {file}:{line} in {report:#}"))
+            .3
+    };
+    assert_eq!(
+        outcome("src/pause.ts", 2, "negate_if"),
+        "timed_out",
+        "{report:#}"
+    );
+    assert_eq!(
+        outcome("src/guard.ts", 2, "negate_if"),
+        "no_result",
+        "{report:#}"
+    );
+    assert_eq!(
+        outcome("src/label.ts", 2, "negate_if"),
+        "killed",
+        "{report:#}"
+    );
+    assert_eq!(
+        outcome("src/label.ts", 2, "swap_comparison"),
+        "caught_by_other",
+        "{report:#}"
+    );
+    for m in got.iter().filter(|g| g.0 == "src/label.ts" && g.1 == 9) {
+        assert_eq!(m.3, "not_executed", "{report:#}");
+    }
+    for m in got.iter().filter(|g| g.0 == "src/unused.ts") {
+        assert_eq!(m.3, "not_executed", "{report:#}");
+    }
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("never load src/unused.ts")),
+        "{report:#}"
+    );
+    let killed = report["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["outcome"] == "caught_by_other")
+        .unwrap();
+    assert_eq!(
+        killed["killed_by"], "src/label.test.ts::minus one is neg",
+        "{killed:#}"
+    );
+    assert!(repo.leftover_tmp().is_empty(), "{:?}", repo.leftover_tmp());
+}
+
+#[test]
+fn the_budget_kills_a_running_vitest_mutant() {
+    let repo = vitest_repo(
+        "8s",
+        &[
+            ("src/pause.ts", TS_PAUSE_BASE),
+            (
+                "src/pause.test.ts",
+                "import { it, expect } from \"vitest\";\nimport { pause } from \"./pause\";\n\nit(\"pauses\", () => {\n  expect(pause(1)).toBe(1);\n});\n",
+            ),
+        ],
+    );
+    repo.write("src/pause.ts", TS_PAUSE_HEAD);
+    repo.write(
+        "src/pause.test.ts",
+        "import { it, expect } from \"vitest\";\nimport { pause } from \"./pause\";\n\nit(\"pauses\", () => {\n  expect(pause(1)).toBe(1);\n});\n\nit(\"pauses again\", () => {\n  expect(pause(2)).toBe(2);\n});\n",
+    );
+
+    let output = repo.titer(&["check", "--json", "--only", "mutate", "--workers", "1"]);
+
+    let report = stdout_json(&output);
+    assert_schema_valid(&report);
+    let mutants = report["mutants"].as_array().unwrap();
+    let hang = mutants
+        .iter()
+        .find(|m| m["operator"] == "negate_if")
+        .unwrap_or_else(|| panic!("{report:#}"));
+    assert_eq!(hang["outcome"], "not_run", "{report:#}");
+    assert!(hang["duration_ms"].is_null(), "{report:#}");
+    assert!(
+        mutants
+            .iter()
+            .all(|m| m["outcome"] != "survived" && m["outcome"] != "timed_out"),
+        "{report:#}"
+    );
+    let total = report["timing"]["total_ms"].as_u64().unwrap();
+    assert!(
+        total < 10_000,
+        "the check overran its 8 s budget: {total} ms"
+    );
+    assert!(repo.leftover_tmp().is_empty(), "{:?}", repo.leftover_tmp());
+}
