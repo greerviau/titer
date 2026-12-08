@@ -56,6 +56,9 @@ pub fn load(ctx: &Context, path: &Path) -> anyhow::Result<Loaded> {
             ));
             continue;
         };
+        if !ctx.covers(runner) {
+            continue;
+        }
         let original = match read_head(&ctx.session, &spec.file) {
             Ok(text) => text,
             Err(_) => {

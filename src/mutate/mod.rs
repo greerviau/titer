@@ -76,6 +76,10 @@ pub struct Mutation {
     pub mutants: Vec<Mutant>,
     pub workers: u32,
     pub warnings: Vec<String>,
+    /// Modules checked for loading, by a canary that ran or by coverage showing their code ran.
+    pub canaries: usize,
+    /// Modules whose canary survived: the selected tests never load them.
+    pub unloaded: Vec<String>,
 }
 
 /// Builds each runner's plan, running the suite on head where a runner has no changed tests.
@@ -558,18 +562,19 @@ pub struct Canaries {
     pub unloaded: Vec<String>,
     /// The deadline left no time for the canary, so the module's mutants are not run.
     pub not_run: Vec<String>,
+    /// How many canaries ran.
+    pub ran: usize,
 }
 
 /// Runs a canary in every module of `files` before the deadline. Returns the modules whose
-/// canary survived or did not run, or an error when every canary survived and no other
-/// module is known to load (`others_loaded`), which means the worktrees do not load the
-/// code. A Rust canary is a compile error, so a build that fails counts as killed.
+/// canary survived or did not run. When every module survived its canary, the worktrees do
+/// not load the code; the gate decides that over every runner's modules. A Rust canary is a
+/// compile error, so a build that fails counts as killed.
 pub fn canaries(
     ctx: &Context,
     workers: &[Worktree],
     plans: &BTreeMap<usize, RunnerPlan>,
     files: &[(usize, String, String)],
-    others_loaded: bool,
 ) -> anyhow::Result<Canaries> {
     let files: Vec<&(usize, String, String)> = files
         .iter()
@@ -630,17 +635,10 @@ pub fn canaries(
             .map(|(j, _)| j.file.clone())
             .collect()
     };
-    let survived = with(MutantOutcome::Survived);
-    if survived.len() == jobs.len() && !others_loaded {
-        bail!(
-            "the canary survived in every mutated module ({}): the worktree is not loading the code titer mutates. \
-             An editable install, a PYTHONPATH that points at the checkout, or a Cargo path dependency outside the repo can cause this.",
-            survived.join(", ")
-        );
-    }
     Ok(Canaries {
-        unloaded: survived,
+        unloaded: with(MutantOutcome::Survived),
         not_run: with(MutantOutcome::NotRun),
+        ran: jobs.len(),
     })
 }
 
@@ -665,6 +663,8 @@ pub fn run(
             mutants: Vec::new(),
             workers: 0,
             warnings,
+            canaries: 0,
+            unloaded: Vec::new(),
         });
     }
     let runners: Vec<usize> = pairs.iter().map(|(_, j)| j.runner).collect();
@@ -699,12 +699,12 @@ pub fn run(
     let (loaded, modules): (Vec<_>, Vec<_>) = modules
         .into_iter()
         .partition(|(runner, file, _)| executed.get(runner).is_some_and(|e| e.loaded(file)));
-    let canaries = canaries(ctx, &worktrees, &plans, &modules, !loaded.is_empty())?;
-    let unloaded = canaries.unloaded;
-    if !unloaded.is_empty() {
+    let canaries = canaries(ctx, &worktrees, &plans, &modules)?;
+    let unloaded = canaries.unloaded.clone();
+    // One warning per module, so a report checked one runner at a time words it the same.
+    for module in &unloaded {
         warnings.push(format!(
-            "the selected tests never load {}; its mutants are reported as not executed",
-            unloaded.join(", ")
+            "the selected tests never load {module}; its mutants are reported as not executed"
         ));
     }
 
@@ -750,6 +750,8 @@ pub fn run(
         mutants,
         workers,
         warnings,
+        canaries: canaries.ran + loaded.len(),
+        unloaded,
     })
 }
 

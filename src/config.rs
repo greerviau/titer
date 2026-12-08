@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::report::Operator;
 
@@ -243,7 +243,7 @@ fn normalize_rel(path: &str) -> Result<String, String> {
 }
 
 /// Opt-in gate rules. By default the gate fails only on unproven changes.
-#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GateConfig {
     #[serde(default)]
@@ -259,7 +259,8 @@ pub struct GateConfig {
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MutateConfig {
-    /// The deadline for mutation, counted from the start of the check, for example "120s".
+    /// The deadline for each runner's mutation, counted from the start of its pass, for
+    /// example "120s".
     /// No canary, mutant, or survivor follow-up run outlives it.
     #[serde(default = "default_budget", with = "humantime_serde_compat")]
     pub budget: Duration,

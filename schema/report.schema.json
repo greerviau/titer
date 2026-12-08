@@ -121,6 +121,29 @@
       ],
       "type": "object"
     },
+    "GateConfig": {
+      "additionalProperties": false,
+      "description": "Opt-in gate rules. By default the gate fails only on unproven changes.",
+      "properties": {
+        "fail_on_crap": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fail_on_passes_on_base": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fail_on_scan": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fail_on_survivors": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "GateStatus": {
       "enum": [
         "pass",
@@ -287,6 +310,80 @@
         {
           "const": "agent",
           "description": "A mutant from `--mutants`.",
+          "type": "string"
+        }
+      ]
+    },
+    "Partial": {
+      "additionalProperties": false,
+      "description": "What a partial report covers, and what the merge needs to decide the gate.",
+      "properties": {
+        "canaries": {
+          "description": "Modules checked for loading, by a canary that ran or by coverage showing their code ran.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gate": {
+          "$ref": "#/$defs/GateConfig",
+          "description": "The `[gate]` rules from titer.toml."
+        },
+        "runners": {
+          "description": "The runners this report checked, in titer.toml order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stopped": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the check stopped with an error. A full check stops every runner there."
+        },
+        "touches_source": {
+          "description": "The covered runners' changes touch supported source lines.",
+          "type": "boolean"
+        },
+        "unloaded": {
+          "description": "Modules whose canary survived: the selected tests never load them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "warnings_before_head": {
+          "description": "How many of `warnings` came before the head run; a check that stops keeps only these.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "runners",
+        "touches_source",
+        "gate",
+        "warnings_before_head",
+        "canaries",
+        "unloaded"
+      ],
+      "type": "object"
+    },
+    "Stop": {
+      "oneOf": [
+        {
+          "const": "head",
+          "description": "A changed test fails on head.",
+          "type": "string"
+        },
+        {
+          "const": "mutate",
+          "description": "Mutation could not run.",
           "type": "string"
         }
       ]
@@ -506,6 +603,17 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "partial": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Partial"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Present on a partial report from `titer check --runner`. Its gate reports only\nerrors; `titer merge` decides the gate. Its `tests` hold head results when prove did\nnot run."
     },
     "schema_version": {
       "type": "string"
