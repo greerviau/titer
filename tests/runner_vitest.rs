@@ -666,3 +666,53 @@ fn a_root_global_setup_runs_in_a_fresh_process_per_run() {
     );
     assert_settings_edit_matches_a_fresh_process(&repo);
 }
+
+#[test]
+fn a_changed_filter_in_the_command_holds_for_every_warm_run() {
+    let repo = Fixture::new();
+    repo.write(".gitignore", "node_modules\n")
+        .write("web/package.json", "{\"type\": \"module\"}\n")
+        .write("web/src/math.ts", MATH)
+        .write("web/a.ts", "export const value = 1;\n")
+        .write("web/b.ts", "export const value = 1;\n")
+        .write(
+            "web/a.test.ts",
+            "import { it, expect } from \"vitest\";\nimport { value } from \"./a\";\n\nit(\"a\", () => {\n  expect(value).toBe(1);\n});\n",
+        )
+        .write(
+            "web/b.test.ts",
+            "import { it, expect } from \"vitest\";\nimport { value } from \"./b\";\n\nit(\"b\", () => {\n  expect(value).toBe(2);\n});\n",
+        );
+    std::os::unix::fs::symlink(fixture_node_modules(), repo.path().join("web/node_modules"))
+        .unwrap();
+    repo.commit_all("base");
+    repo.write("web/a.ts", "export const value = 1; // changed\n");
+    let toml = format!(
+        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"{}\", \"run\", \"--changed\", \"HEAD\"]\n",
+        fixture_node_modules().join(".bin/vitest").display()
+    );
+    let runner = Runner::new(Config::parse(&toml).unwrap().runners.remove(0));
+    let cases = vec![
+        case(&runner, "web/a.test.ts", &[], "a", 4),
+        case(&runner, "web/b.test.ts", &[], "b", 4),
+    ];
+    let mut warm = Warm::default();
+
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let runs: Vec<TestRun> = (0..3)
+        .map(|_| run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None))
+        .collect();
+
+    assert_eq!(
+        statuses(&fresh, &cases),
+        [CaseResult::Passed, CaseResult::NotRun],
+        "{fresh:?}"
+    );
+    for warm_run in &runs {
+        assert_eq!(
+            statuses(warm_run, &cases),
+            statuses(&fresh, &cases),
+            "{warm_run:?}"
+        );
+    }
+}

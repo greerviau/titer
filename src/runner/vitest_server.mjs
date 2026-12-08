@@ -88,6 +88,8 @@ if (stale) {
 }
 await vitest.standalone();
 log = "";
+// Each run ends by dropping --changed and --related, as if it were watch mode's first run.
+const selection = { changed: vitest.config.changed, related: vitest.config.related };
 // The root config, each project's config, and the files they import load once, at startup.
 const deps = [vitest, ...projects].flatMap((p) => [
   ...(p.vite?.config?.configFile ? [p.vite.config.configFile] : []),
@@ -105,6 +107,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     vitest.watcher?.invalidates?.add(file);
   }
   vitest.config.outputFile = request.output;
+  vitest.config.changed = selection.changed;
+  vitest.config.related = selection.related && [...selection.related];
   try {
     const specs = await vitest.getRelevantTestSpecifications([...filter, ...request.filters]);
     if (specs.length) await vitest.runTestSpecifications(specs, false);
