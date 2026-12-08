@@ -1,0 +1,15 @@
+main   totals [58.6, 56.5, 57.0, 59.2, 59.9] median 58.6
+branch totals [51.6, 52.5, 52.6, 84.6, 56.5] median 52.6
+
+| PR | main median s | branch median s | exit, gate, verdicts, mutant outcomes identical in all 10 runs |
+|---|---|---|---|
+| click#3678 | 13.1 | 11.6 | yes {"killed": 7, "survived": 2} |
+| click#3208 | 1.7 | 1.7 | yes {} |
+| click#3299 | 4.4 | 4.1 | yes {"killed": 3} |
+| click#3021 | 15.3 | 15.6 | yes {"killed": 8, "timed_out": 1} |
+| click#2935 | 3.7 | 3.3 | yes {"killed": 1} |
+| ufo#335 | 3.8 | 3.3 | yes {"killed": 2} |
+| ufo#313 | 5.4 | 4.7 | yes {"killed": 13} |
+| ufo#284 | 2.0 | 2.1 | yes {} |
+| ufo#286 | 3.6 | 3.2 | yes {"killed": 1} |
+| ufo#242 | 4.0 | 3.4 | yes {"killed": 2} |

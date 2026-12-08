@@ -1,0 +1,10 @@
+{"pr": "click#3678", "seconds": 11.6, "exit": 0, "gate": "pass", "verdicts": {"assertion": 5, "passes_on_base": 2}, "mutants": {"killed": 7, "survived": 2}}
+{"pr": "click#3208", "seconds": 1.7, "exit": 0, "gate": "pass", "verdicts": {"assertion": 1}, "mutants": {}}
+{"pr": "click#3299", "seconds": 4.2, "exit": 0, "gate": "pass", "verdicts": {"exception": 1}, "mutants": {"killed": 3}}
+{"pr": "click#3021", "seconds": 15.8, "exit": 0, "gate": "pass", "verdicts": {"assertion": 1}, "mutants": {"killed": 8, "timed_out": 1}}
+{"pr": "click#2935", "seconds": 4.7, "exit": 0, "gate": "pass", "verdicts": {"assertion": 1}, "mutants": {"killed": 1}}
+{"pr": "ufo#335", "seconds": 5.8, "exit": 0, "gate": "pass", "verdicts": {"assertion": 1}, "mutants": {"killed": 2}}
+{"pr": "ufo#313", "seconds": 7.4, "exit": 0, "gate": "pass", "verdicts": {"assertion": 2}, "mutants": {"killed": 13}}
+{"pr": "ufo#284", "seconds": 26.5, "exit": 0, "gate": "pass", "verdicts": {"exception": 1, "passes_on_base": 1}, "mutants": {}}
+{"pr": "ufo#286", "seconds": 3.4, "exit": 0, "gate": "pass", "verdicts": {"assertion": 1}, "mutants": {"killed": 1}}
+{"pr": "ufo#242", "seconds": 3.5, "exit": 0, "gate": "pass", "verdicts": {"assertion": 1}, "mutants": {"killed": 2}}
