@@ -2,11 +2,11 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::{
-    Fixture, assert_schema_valid, fixture_node_modules_with_coverage, fixture_python,
-    fixture_python_with_coverage, stdout_json,
+    Fixture, assert_schema_valid, fixture_node_modules, fixture_node_modules_with_coverage,
+    fixture_python, fixture_python_with_coverage, stdout_json,
 };
 use serde_json::Value;
 
@@ -446,4 +446,46 @@ fn a_sentinel_marks_its_run_in_a_module_that_defines_its_own_open() {
     assert_eq!(killed.len(), 3, "{report:#}");
     assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
     assert_eq!(killed, on_line(&without, 9), "{report:#}");
+}
+
+/// A module with its own `Reflect` and `globalThis`, run through `new Function` by
+/// a test that catches the sentinel's Error.
+fn shadowing_vitest_repo() -> Fixture {
+    let repo = Fixture::new();
+    let module = |body: &str| {
+        format!(
+            "const Reflect = {{ get: () => undefined }};\nconst globalThis = {{}};\nexport function f(x) {{\n  {body}\n}}\n"
+        )
+    };
+    repo.write(".gitignore", "node_modules\n")
+        .write(
+            "titer.toml",
+            "[[runner]]\nkind = \"vitest\"\ncommand = [\"npx\", \"--no-install\", \"vitest\", \"run\"]\n",
+        )
+        .write("package.json", "{\n  \"type\": \"module\"\n}\n")
+        .write("app.js", &module("return x;"));
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.js", &module("return x * 2;")).write(
+        "app.test.js",
+        "import { it, expect } from \"vitest\";\nimport { readFileSync } from \"node:fs\";\nimport * as app from \"./app.js\";\n\nit(\"runs f\", () => {\n  const src = readFileSync(new URL(\"./app.js\", import.meta.url), \"utf8\");\n  const f = new Function(src.replaceAll(\"export \", \"\") + \"\\nreturn f;\")();\n  try {\n    expect(f(3)).toBe(6);\n  } catch (e) {\n    if (!String(e?.message ?? e).includes(\"titer sentinel\")) throw e;\n  }\n  expect(typeof app.f).toBe(\"function\");\n});\n",
+    );
+    repo
+}
+
+#[test]
+fn a_javascript_sentinel_marks_its_run_in_a_module_that_shadows_its_globals() {
+    let with_deps = |deps: PathBuf| {
+        let repo = shadowing_vitest_repo();
+        std::os::unix::fs::symlink(deps, repo.path().join("node_modules")).unwrap();
+        check(&repo)
+    };
+    let without = with_deps(fixture_node_modules());
+
+    let report = with_deps(fixture_node_modules_with_coverage());
+
+    let killed = on_line(&report, 4);
+    assert_eq!(killed.len(), 3, "{report:#}");
+    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
+    assert_eq!(killed, on_line(&without, 4), "{report:#}");
 }

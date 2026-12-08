@@ -830,20 +830,30 @@ fn python_exit(marker: Option<&Path>) -> String {
 
 /// The statement a TypeScript or JavaScript sentinel throws with, which first writes
 /// `marker` when one is given. As in the canary, a runtime without Node writes no marker.
-/// `Reflect.get` is valid JavaScript, and TypeScript types its result as `any`.
+/// The marked form runs its code through the realm's own `Function`, reached as a property
+/// of an arrow function, so `process` and `Error` resolve in the global scope and names the
+/// module binds itself, such as its own `Reflect` or `globalThis`, cannot stop the marker.
 fn ts_throw(marker: Option<&Path>) -> String {
     match marker {
         None => "throw new Error(\"titer sentinel\");".to_string(),
-        Some(m) => format!(
-            "{{ try {{ Reflect.get(globalThis, \"process\")?.getBuiltinModule?.(\"node:fs\")?.writeFileSync({}, \"\"); }} catch {{}} throw new Error(\"titer sentinel\"); }}",
-            js_string(m)
-        ),
+        Some(m) => {
+            let body = format!(
+                "try {{ process.getBuiltinModule(\"node:fs\").writeFileSync({}, \"\"); }} catch {{}} return new Error(\"titer sentinel\");",
+                js_string(m)
+            );
+            format!("throw (() => {{}}).constructor({})();", js_literal(&body))
+        }
     }
 }
 
 /// `path` as a quoted string literal that Python, JavaScript, and TypeScript all read.
 fn js_string(path: &Path) -> String {
-    serde_json::to_string(&path.to_string_lossy()).expect("a string serializes")
+    js_literal(&path.to_string_lossy())
+}
+
+/// `text` as a quoted string literal that Python, JavaScript, and TypeScript all read.
+fn js_literal(text: &str) -> String {
+    serde_json::to_string(text).expect("a string serializes")
 }
 
 /// The one contiguous edit that turns `before` into `after`: the byte range it replaces in
@@ -1252,10 +1262,9 @@ def g():
         let ts = "function f(x: number) {\n  if (x > 1) return 2; else if (x < 0) return 0;\n  return x;\n}\n";
         let (out, probed) = sentinels(Lang::TypeScript, ts, &[2, 3], marker).unwrap();
         assert_eq!(probed, vec![3]);
-        assert!(
-            out.contains("  { try { Reflect.get(globalThis, \"process\")?.getBuiltinModule?.(\"node:fs\")?.writeFileSync(\"/run/m\", \"\"); } catch {} throw new Error(\"titer sentinel\"); }\n  return x;"),
-            "{out}"
-        );
+        // The marker code runs through the realm's own Function, so it sees only globals.
+        let throw = r#"throw (() => {}).constructor("try { process.getBuiltinModule(\"node:fs\").writeFileSync(\"/run/m\", \"\"); } catch {} return new Error(\"titer sentinel\");")();"#;
+        assert!(out.contains(&format!("  {throw}\n  return x;")), "{out}");
         assert_eq!(sentinels(Lang::TypeScript, ts, &[2], marker), None);
         // A probed statement that starts like the sentinel still gets the whole marked raise.
         let raises = "def f():\n    raise SystemExit(2)\n";
@@ -1269,7 +1278,11 @@ def g():
         let (out, probed) = sentinels(Lang::TypeScript, js, &[4], marker).unwrap();
         assert_eq!(probed, vec![4]);
         assert!(
-            out.contains("} else if ((() => { if (typeof 0 === \"number\") { try { Reflect.get(globalThis, \"process\")"),
+            out.contains(
+                &("} else if ((() => { if (typeof 0 === \"number\") ".to_string()
+                    + throw
+                    + " })(), (x < 0)) {")
+            ),
             "{out}"
         );
         assert!(!out.contains(" as "), "{out}");
