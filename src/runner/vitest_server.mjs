@@ -43,6 +43,19 @@ if (typeof api.createVitest !== "function" || typeof api.parseCLI !== "function"
 
 const { filter, options } = api.parseCLI(argv);
 if (options.watch || !options.run) unsupported("the command does not run `vitest run`");
+// Options that one vitest handles across runs as `vitest run` does for one run: titer's own
+// flags and a few that pick the config, projects, workers, or timeouts. Any other option
+// may hold state across runs or take CLI handling that parseCLI skips, so it runs fresh.
+const known = new Set([
+  "--", "color", "run", "reporter", "outputFile", "includeTaskLocation", "coverage",
+  "passWithNoTests", "bail", "cache", "fsModuleCachePath", "config", "c", "root", "r",
+  "dir", "project", "p", "exclude", "changed", "related", "typecheck", "environment",
+  "maxWorkers", "testTimeout", "hookTimeout", "teardownTimeout", "silent", "globals",
+]);
+const unknown = Object.keys(options).filter((key) => !known.has(key));
+if (unknown.length || options["--"]?.length) {
+  unsupported(`the command passes options that run fresh: ${unknown.join(", ") || "--"}`);
+}
 // What `vitest run` sets up before it loads the config, which can read any of it.
 process.env.TEST = "true";
 process.env.VITEST = "true";
@@ -51,6 +64,7 @@ if (options.exclude) {
   options.cliExclude = [options.exclude].flat();
   delete options.exclude;
 }
+if (typeof options.typecheck?.only === "boolean") options.typecheck.enabled ??= true;
 let vitest;
 try {
   vitest = await api.createVitest("test", { ...options, watch: false }, {}, {
@@ -75,17 +89,21 @@ const projects = [
     ...vitest.projects,
   ]),
 ];
-// A worker that outlives a run keeps the modules it loaded, and a global setup runs once
-// per vitest, so neither would see the next mutant.
+// A worker that outlives a run keeps the modules it loaded, a global setup runs once per
+// vitest, and a shuffle seed is drawn once per vitest, so none of them would match a fresh
+// run. Only the isolated forks and threads pools start each test file from scratch.
 const stale = projects.find(
   (p) =>
     p.config.isolate === false ||
+    !["forks", "threads", undefined].includes(p.config.pool) ||
     p.config.globalSetup?.length ||
     p.config.browser?.enabled ||
-    p.config.typecheck?.enabled,
+    p.config.typecheck?.enabled ||
+    p.config.sequence?.shuffle ||
+    p.config.experimental?.preParse,
 );
 if (stale) {
-  unsupported("a project shares workers or a global setup between runs, runs in a browser, or typechecks");
+  unsupported("a project's config does not let one vitest run like a fresh one");
 }
 await vitest.standalone();
 log = "";

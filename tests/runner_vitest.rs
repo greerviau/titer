@@ -761,3 +761,49 @@ fn a_wrapper_script_named_vitest_keeps_what_it_sets() {
         "{second:?}"
     );
 }
+
+/// Runs the selection fresh and then twice warm with `args` after `vitest run`, and checks
+/// that every warm run matches the fresh one.
+fn assert_warm_matches_fresh_with(args: &str, cases_of: impl Fn(&Runner) -> Vec<TestCase>) {
+    let repo = fixture();
+    repo.write("web/src/other.test.ts", "import { it, expect } from \"vitest\";\n\nit(\"other\", () => {\n  expect(1).toBe(1);\n});\n");
+    let toml = format!(
+        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"{}\", \"run\", {args}]\n",
+        fixture_node_modules().join(".bin/vitest").display()
+    );
+    let runner = Runner::new(Config::parse(&toml).unwrap().runners.remove(0));
+    let cases = cases_of(&runner);
+    let mut warm = Warm::default();
+
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let first = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    let second = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+
+    assert_eq!(
+        statuses(&first, &cases),
+        statuses(&fresh, &cases),
+        "{first:?}\n{fresh:?}"
+    );
+    assert_eq!(
+        statuses(&second, &cases),
+        statuses(&fresh, &cases),
+        "{second:?}"
+    );
+}
+
+#[test]
+fn typecheck_only_in_the_command_runs_as_a_fresh_process_does() {
+    assert_warm_matches_fresh_with("\"--typecheck.only\"", |runner| {
+        vec![case(runner, FILE, &["outer"], "works", 13)]
+    });
+}
+
+#[test]
+fn an_option_outside_the_known_set_runs_as_a_fresh_process_does() {
+    assert_warm_matches_fresh_with("\"--listTags\"", |runner| {
+        vec![
+            case(runner, FILE, &["outer"], "works", 13),
+            case(runner, "web/src/other.test.ts", &[], "other", 3),
+        ]
+    });
+}
