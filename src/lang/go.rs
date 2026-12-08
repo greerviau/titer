@@ -185,7 +185,15 @@ fn find_subtests(
                     skip,
                     home: body_scope(body),
                 };
-                find_subtests(body, &bindings_with(&here, inner), exclude, source, out);
+                // Nothing in a skipped callback runs, whichever test's `t` it calls.
+                let outer: Vec<Binding> = here
+                    .iter()
+                    .map(|o| Binding {
+                        skip: o.skip || skip,
+                        ..o.clone()
+                    })
+                    .collect();
+                find_subtests(body, &bindings_with(&outer, inner), exclude, source, out);
             }
             continue;
         }
@@ -821,6 +829,29 @@ func TestOuter(t *testing.T) {
         assert_eq!(
             names,
             vec!["TestOuter", "if init", "switch init", "for init", "after"]
+        );
+    }
+
+    #[test]
+    fn a_skipped_callback_skips_calls_on_an_outer_t() {
+        let source = r#"package p
+
+func TestOuter(t *testing.T) {
+	t.Run("skipped", func(u *testing.T) {
+		u.Skip("later")
+		t.Run("unreachable", func(v *testing.T) {})
+	})
+	t.Run("reachable", func(v *testing.T) {})
+}
+"#;
+        assert_eq!(
+            summary(&find_tests(Lang::Go, source, PythonStyle::Pytest)),
+            vec![
+                "TestOuter 3-9 func 3",
+                "TestOuter/skipped 4-7 func 4 skip",
+                "TestOuter/unreachable 6-6 func 6 skip",
+                "TestOuter/reachable 8-8 func 8",
+            ]
         );
     }
 
