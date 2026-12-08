@@ -79,7 +79,6 @@ pub struct CallFilter {
 
 const LOGGER_ROOTS: &[&str] = &[
     "log", "logger", "logging", "console", "_log", "_logger", "LOG", "LOGGER", "print", "warnings",
-    "slog",
 ];
 /// Go's printing to standard output, which code uses as logging.
 const PRINT_CALLS: &[&str] = &["fmt.Print", "fmt.Printf", "fmt.Println"];
@@ -109,19 +108,32 @@ impl CallFilter {
             .next()
             .unwrap_or(callee);
         let last = callee.rsplit('.').next().unwrap_or(callee);
-        if LOGGER_ROOTS.contains(&root) || PRINT_CALLS.contains(&callee) {
+        if LOGGER_ROOTS.contains(&root) {
             return true;
         }
-        let receiver_is_logger = callee
-            .rsplit_once('.')
-            .is_some_and(|(recv, _)| recv.to_lowercase().contains("log"));
-        if receiver_is_logger && (LOG_METHODS.contains(&last) || is_go_log_method(last)) {
+        if receiver_is_logger(callee) && LOG_METHODS.contains(&last) {
             return true;
         }
         self.excluded
             .iter()
             .any(|e| e == raw || e == callee || e == last)
     }
+
+    /// `skips`, plus Go's logging: `slog`, `fmt.Print*`, and exported logger methods.
+    pub fn skips_go(&self, callee: &str) -> bool {
+        let callee = callee.trim();
+        let last = callee.rsplit('.').next().unwrap_or(callee);
+        self.skips(callee)
+            || callee.starts_with("slog.")
+            || PRINT_CALLS.contains(&callee)
+            || (receiver_is_logger(callee) && is_go_log_method(last))
+    }
+}
+
+fn receiver_is_logger(callee: &str) -> bool {
+    callee
+        .rsplit_once('.')
+        .is_some_and(|(recv, _)| recv.to_lowercase().contains("log"))
 }
 
 /// An exported Go logger method such as `Info`, `Errorf`, `Debugw`, or `WarnContext`.
@@ -644,7 +656,7 @@ impl Gen<'_> {
                 let callee = text(func, self.source);
                 if callee == "panic" {
                     self.push(node, Operator::RemoveRaise, ";");
-                } else if !self.calls.skips(callee) {
+                } else if !self.calls.skips_go(callee) {
                     self.push(node, Operator::RemoveCall, ";");
                 }
             }
@@ -1275,6 +1287,34 @@ func f(xs []int, ok bool, p *int) (int, error) {
     }
 
     #[test]
+    fn go_logging_names_stay_removable_in_other_languages() {
+        let py = "def f():\n    fmt.Println('value')\n    slog.save()\n";
+        let cands = generate(Lang::Python, py, &lines(2..=3), &CallFilter::default(), &[]);
+        assert_eq!(
+            summary(&cands),
+            vec![
+                "2 RemoveCall fmt.Println('value') -> pass",
+                "3 RemoveCall slog.save() -> pass",
+            ]
+        );
+        let ts = "function f() {\n  fmt.Println('value');\n  slog.save();\n}\n";
+        let cands = generate(
+            Lang::TypeScript,
+            ts,
+            &lines(2..=3),
+            &CallFilter::default(),
+            &[],
+        );
+        assert_eq!(
+            summary(&cands),
+            vec![
+                "2 RemoveCall fmt.Println('value'); -> ;",
+                "3 RemoveCall slog.save(); -> ;",
+            ]
+        );
+    }
+
+    #[test]
     fn go_canary_and_sentinels() {
         assert_eq!(
             canary(Lang::Go, "package p\n", Path::new("/m")),
@@ -1528,13 +1568,22 @@ func f(xs []int, ok bool, p *int) (int, error) {
             "s.log.Println",
             "fmt.Println",
         ] {
-            assert!(filter.skips(callee), "{callee}");
+            assert!(filter.skips_go(callee), "{callee}");
         }
         for callee in [
             "fmt.Fprintf",
             "s.store.Put",
             "catalog.Render",
             "s.metrics.Infof",
+        ] {
+            assert!(!filter.skips_go(callee), "{callee}");
+        }
+        // Go's logging names are only logging in Go.
+        for callee in [
+            "slog.save",
+            "fmt.Println",
+            "s.logger.Errorf",
+            "s.log.Println",
         ] {
             assert!(!filter.skips(callee), "{callee}");
         }
