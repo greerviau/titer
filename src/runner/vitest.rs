@@ -26,7 +26,12 @@ pub fn test_id(rel: &str, line: u32) -> String {
 }
 
 pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
-    run_with(runner, req, Instant::now(), |report, selectors, spent| {
+    run_since(runner, req, Instant::now())
+}
+
+/// Runs the request in its own processes, with the time since `started` already spent.
+fn run_since(runner: &Runner, req: &RunRequest, started: Instant) -> anyhow::Result<TestRun> {
+    run_with(runner, req, started, |report, selectors, spent| {
         exec_process(runner, req, report, selectors, spent)
     })
 }
@@ -187,7 +192,8 @@ pub fn prestart(runner: &Runner, warm: &mut Warm, worktree: &Path, scratch: &Pat
 /// Runs the request in `warm`'s vitest, starting it first when needed. A runner that the
 /// warm vitest does not cover turns `warm` cold and runs its own process; an attempt whose
 /// warm vitest exits mid-run runs its own process too. A warm vitest that times out is
-/// killed, and the next run starts a new one.
+/// killed, and the next run starts a new one. The request's timeout covers all of it,
+/// waiting for the warm vitest to start included.
 pub fn run_warm(
     runner: &Runner,
     warm: &mut Warm,
@@ -217,7 +223,7 @@ pub fn run_warm(
         }
     }
     if warm.cold {
-        return run(runner, req);
+        return run_since(runner, req, started);
     }
     // vitest loads its config only at startup, so a config that imports an edited file
     // needs a new process for every run.
@@ -228,7 +234,7 @@ pub fn run_warm(
     if loads_edited {
         warm.server = None;
         warm.cold = true;
-        return run(runner, req);
+        return run_since(runner, req, started);
     }
     run_with(runner, req, started, |report, selectors, spent| {
         let limit = req
@@ -249,7 +255,7 @@ pub fn run_warm(
             }
             None => {
                 warm.server = None;
-                exec_process(runner, req, report, selectors, spent)
+                exec_process(runner, req, report, selectors, started.elapsed())
             }
         }
     })

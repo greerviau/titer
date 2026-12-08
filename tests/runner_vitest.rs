@@ -307,6 +307,18 @@ fn run_warm(
     selection: Selection,
     timeout: Option<std::time::Duration>,
 ) -> TestRun {
+    run_warm_after(repo, runner, warm, selection, timeout, "web/src/math.ts")
+}
+
+/// A warm run after the mutate tier wrote `edited`.
+fn run_warm_after(
+    repo: &Fixture,
+    runner: &Runner,
+    warm: &mut Warm,
+    selection: Selection,
+    timeout: Option<std::time::Duration>,
+    edited: &str,
+) -> TestRun {
     let scratch = repo.scratch().join("warm");
     runner
         .run_warm(
@@ -319,7 +331,7 @@ fn run_warm(
                 deadline: titer::deadline::Deadline::NONE,
                 scratch: &scratch,
             },
-            "web/src/math.ts",
+            edited,
         )
         .unwrap()
 }
@@ -356,9 +368,17 @@ fn a_warm_vitest_sees_each_edit_and_matches_a_fresh_process() {
     );
     assert_eq!(statuses(&mutated, &cases), statuses(&fresh, &cases));
 
-    // A file restored after a run is reloaded too, though the next run names no edit.
-    repo.write("web/src/math.ts", MATH);
-    let restored = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    // A file restored after a run is reloaded too, when the next run edits another file.
+    repo.write("web/src/math.ts", MATH)
+        .write("web/src/other.ts", "export const other = 1;\n");
+    let restored = run_warm_after(
+        &repo,
+        &runner,
+        &mut warm,
+        Selection::Tests(&cases),
+        None,
+        "web/src/other.ts",
+    );
     assert_eq!(
         statuses(&restored, &cases),
         [CaseResult::Passed, CaseResult::Passed],
@@ -447,4 +467,93 @@ fn a_command_that_does_not_name_vitest_runs_a_process_per_run() {
     let first = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
 
     assert_eq!(statuses(&first, &cases), [CaseResult::Passed], "{first:?}");
+}
+
+#[test]
+fn a_warm_vitest_loads_its_config_with_the_environment_of_vitest_run() {
+    let repo = fixture();
+    repo.write(
+        "web/vite.config.ts",
+        "export default {\n  define: { __UNDER_VITEST__: JSON.stringify(process.env.VITEST === \"true\" && process.env.TEST === \"true\") },\n};\n",
+    )
+    .write(
+        "web/src/env.test.ts",
+        "import { it, expect } from \"vitest\";\n\ndeclare const __UNDER_VITEST__: boolean;\n\nit(\"sees vitest\", () => {\n  expect(__UNDER_VITEST__).toBe(true);\n});\n",
+    );
+    let runner = runner();
+    let cases = vec![case(&runner, "web/src/env.test.ts", &[], "sees vitest", 5)];
+    let mut warm = Warm::default();
+
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let warm_run = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+
+    assert_eq!(statuses(&fresh, &cases), [CaseResult::Passed], "{fresh:?}");
+    assert_eq!(
+        statuses(&warm_run, &cases),
+        [CaseResult::Passed],
+        "{warm_run:?}"
+    );
+}
+
+#[test]
+fn waiting_for_a_warm_vitest_to_start_counts_against_the_timeout() {
+    let repo = fixture();
+    repo.write(
+        "web/vite.config.ts",
+        "await new Promise((r) => setTimeout(r, 4000));\nexport default {};\n",
+    );
+    let runner = runner();
+    let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
+    let mut warm = Warm::default();
+    let timeout = std::time::Duration::from_secs(1);
+
+    let started = std::time::Instant::now();
+    let slow = run_warm(
+        &repo,
+        &runner,
+        &mut warm,
+        Selection::Tests(&cases),
+        Some(timeout),
+    );
+
+    assert!(slow.timed_out && !slow.past_deadline, "{slow:?}");
+    assert!(
+        started.elapsed() < timeout + std::time::Duration::from_millis(700),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_fallback_after_the_warm_vitest_dies_gets_only_the_time_left() {
+    let repo = fixture();
+    let runner = runner();
+    let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
+    let mut warm = Warm::default();
+    run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+
+    // The test worker waits 1.5 s, then kills the vitest that started it.
+    repo.write(
+        "web/src/math.ts",
+        &MATH.replace(
+            "return a + b;",
+            "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);\n  process.kill(process.ppid, \"SIGKILL\");\n  return a + b;",
+        ),
+    );
+    let timeout = std::time::Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    let killed = run_warm(
+        &repo,
+        &runner,
+        &mut warm,
+        Selection::Tests(&cases),
+        Some(timeout),
+    );
+
+    assert!(killed.timed_out, "{killed:?}");
+    assert!(
+        started.elapsed() < timeout + std::time::Duration::from_millis(700),
+        "took {:?}",
+        started.elapsed()
+    );
 }

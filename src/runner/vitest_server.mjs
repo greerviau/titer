@@ -42,11 +42,20 @@ if (typeof api.createVitest !== "function" || typeof api.parseCLI !== "function"
 
 const { filter, options } = api.parseCLI(argv);
 if (options.watch || !options.run) unsupported("the command does not run `vitest run`");
+// What `vitest run` sets up before it loads the config, which can read any of it.
+process.env.TEST = "true";
+process.env.VITEST = "true";
+process.env.NODE_ENV ??= "test";
+if (options.exclude) {
+  options.cliExclude = [options.exclude].flat();
+  delete options.exclude;
+}
 let vitest;
 try {
   vitest = await api.createVitest("test", { ...options, watch: false }, {}, {
     stdout: sink(),
     stderr: sink(),
+    cliFilters: filter,
   });
 } catch (error) {
   unsupported(`vitest did not start: ${error?.message ?? error}`);
