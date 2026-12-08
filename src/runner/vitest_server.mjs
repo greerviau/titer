@@ -102,12 +102,30 @@ if (stale) {
   unsupported("a project's config does not let one vitest run like a fresh one");
 }
 // A plugin lives in this process, so whatever state it keeps carries from one run into the
-// next. Only vite's and vitest's own plugins are known not to change what a run transforms.
-const own = (name) => /^(vite:|vitest|builtin:)/.test(name ?? "") || name === "alias";
-const custom = projects
-  .flatMap((p) => p.vite?.config?.plugins ?? [{ name: "unknown" }])
-  .map((plugin) => plugin?.name)
-  .filter((name) => !own(name));
+// next. A config's plugins cannot be told apart by name, so each project may hold only the
+// plugins that this vitest registers with no config file at all, as many times as it does.
+const count = (plugins) => {
+  const counts = new Map();
+  for (const plugin of plugins ?? []) counts.set(plugin?.name, (counts.get(plugin?.name) ?? 0) + 1);
+  return counts;
+};
+let bare;
+try {
+  const empty = await api.createVitest(
+    "test",
+    { config: false, root: vitest.config.root, watch: false, run: true },
+    {},
+    { stdout: sink(), stderr: sink() },
+  );
+  bare = count(empty.vite?.config?.plugins);
+  await empty.close();
+} catch (error) {
+  unsupported(`vitest did not start without a config: ${error?.message ?? error}`);
+}
+const custom = projects.flatMap((p) => {
+  if (!p.vite?.config?.plugins) return ["unknown"];
+  return [...count(p.vite.config.plugins)].filter(([name, n]) => n > (bare.get(name) ?? 0)).map(([name]) => name);
+});
 if (custom.length) {
   unsupported(`the config uses plugins that may keep state between runs: ${[...new Set(custom)].join(", ")}`);
 }

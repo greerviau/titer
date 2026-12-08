@@ -810,10 +810,28 @@ fn an_option_outside_the_known_set_runs_as_a_fresh_process_does() {
 
 #[test]
 fn a_config_plugin_with_state_runs_as_a_fresh_process_does() {
+    assert_plugin_with_state_runs_as_a_fresh_process_does("counter");
+}
+
+#[test]
+fn a_config_plugin_named_like_vites_own_runs_as_a_fresh_process_does() {
+    for name in [
+        "vite:counter",
+        "vitest:counter",
+        "builtin:counter",
+        "alias",
+        "vite:json",
+    ] {
+        assert_plugin_with_state_runs_as_a_fresh_process_does(name);
+    }
+}
+
+fn assert_plugin_with_state_runs_as_a_fresh_process_does(name: &str) {
     let repo = fixture();
     repo.write(
         "web/vite.config.ts",
-        "let count = 0;\n\nexport default {\n  test: { fsModuleCache: false },\n  plugins: [\n    {\n      name: \"counter\",\n      transform(code: string, id: string) {\n        if (id.endsWith(\"/math.ts\")) return code.replace(\"a + b\", \"a + b + \" + (++count - 1));\n      },\n    },\n  ],\n};\n",
+        &"let count = 0;\n\nexport default {\n  test: { fsModuleCache: false },\n  plugins: [\n    {\n      name: \"PLUGIN\",\n      transform(code: string, id: string) {\n        if (id.endsWith(\"/math.ts\")) return code.replace(\"a + b\", \"a + b + \" + (++count - 1));\n      },\n    },\n  ],\n};\n"
+            .replace("PLUGIN", name),
     );
     let runner = runner();
     let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
@@ -833,7 +851,7 @@ fn a_config_plugin_with_state_runs_as_a_fresh_process_does() {
         assert_eq!(
             statuses(warm_run, &cases),
             statuses(&fresh, &cases),
-            "{warm_run:?}"
+            "{name}: {warm_run:?}"
         );
     }
 }
