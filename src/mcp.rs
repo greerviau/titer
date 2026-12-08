@@ -133,18 +133,40 @@ pub fn handle(cwd: &Path, line: &str) -> Option<Value> {
         Err(e) => return Some(error(Value::Null, PARSE_ERROR, format!("parse error: {e}"))),
     };
     let id = message.get("id").cloned();
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        // A response from the client, which this server never asks for, needs no reply.
-        if id.is_some() && (message.get("result").is_some() || message.get("error").is_some()) {
-            return None;
-        }
-        return Some(error(
-            id.unwrap_or(Value::Null),
+    // MCP ids are strings or numbers; any other id cannot be echoed back.
+    let valid_id = id
+        .as_ref()
+        .filter(|id| id.is_string() || id.is_number())
+        .cloned();
+    let method = message.get("method").and_then(Value::as_str);
+    // A response from the client, which this server never asks for, needs no reply.
+    if method.is_none()
+        && valid_id.is_some()
+        && (message.get("result").is_some() || message.get("error").is_some())
+    {
+        return None;
+    }
+    let invalid = |reason: &str| {
+        let id = valid_id.clone().unwrap_or(Value::Null);
+        Some(error(
+            id,
             INVALID_REQUEST,
-            "invalid request".into(),
-        ));
+            format!("invalid request: {reason}"),
+        ))
     };
-    let id = id?;
+    if !message.is_object() {
+        return invalid("not a JSON object");
+    }
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return invalid("jsonrpc must be \"2.0\"");
+    }
+    if id.is_some() && valid_id.is_none() {
+        return invalid("id must be a string or a number");
+    }
+    let Some(method) = method else {
+        return invalid("method must be a string");
+    };
+    let id = valid_id?;
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let result = match method {
         "initialize" => Ok(initialize(&params)),
@@ -282,6 +304,51 @@ mod tests {
         );
         let r = reply(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"x"}}"#);
         assert_eq!(r["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn malformed_envelopes_are_invalid_requests() {
+        let cases = [
+            (r#"{"id":1,"method":"ping"}"#, json!(1)),
+            (r#"{"jsonrpc":"9.0","id":"a","method":"ping"}"#, json!("a")),
+            (r#"{"jsonrpc":2,"id":1,"method":"ping"}"#, json!(1)),
+            (r#"{"jsonrpc":"9.0","id":{},"method":"ping"}"#, Value::Null),
+            (r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#, Value::Null),
+            (r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#, Value::Null),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+                Value::Null,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+                Value::Null,
+            ),
+            (r#"{"jsonrpc":"2.0","id":1,"method":7}"#, json!(1)),
+            (
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized","id":{}}"#,
+                Value::Null,
+            ),
+            (r#"{"method":"notifications/initialized"}"#, Value::Null),
+        ];
+        for (line, id) in cases {
+            let r = reply(line);
+            assert_eq!(r["error"]["code"], INVALID_REQUEST, "{line}: {r}");
+            assert_eq!(r["id"], id, "{line}: {r}");
+            assert_eq!(r["jsonrpc"], "2.0");
+            assert!(r.get("result").is_none(), "{line}: {r}");
+        }
+    }
+
+    #[test]
+    fn string_and_number_ids_are_echoed() {
+        assert_eq!(
+            reply(r#"{"jsonrpc":"2.0","id":"x","method":"ping"}"#)["id"],
+            "x"
+        );
+        assert_eq!(
+            reply(r#"{"jsonrpc":"2.0","id":4.5,"method":"ping"}"#)["id"],
+            4.5
+        );
     }
 
     #[test]
