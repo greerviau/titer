@@ -178,6 +178,24 @@ impl Git {
             .collect())
     }
 
+    /// Whether any file of `tree` matching one of `globs` has a line matching the extended
+    /// regex `pattern`.
+    pub fn grep_any(&self, tree: &str, pattern: &str, globs: &[&str]) -> anyhow::Result<bool> {
+        let mut cmd = self.command();
+        cmd.args(["grep", "-q", "-E", "-e", pattern, tree, "--"])
+            .args(globs);
+        let shown = format!("{cmd:?}");
+        let out = process::output(cmd).context("cannot run git")?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(
+                "{shown} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
     /// Writes every file of `tree` under `dest`, without registering a git worktree.
     pub fn materialize(&self, tree: &str, dest: &Path, scratch_index: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(dest)?;
