@@ -815,12 +815,14 @@ pub fn sentinels(
 }
 
 /// The exception a Python sentinel raises, written as an expression that first writes
-/// `marker` when one is given.
+/// `marker` when one is given. The marked form takes `open` and `SystemExit` from the
+/// builtins of a fresh generator's frame, passed into a lambda as `b`, so names the module
+/// binds itself, such as its own `open`, cannot stop the marker or the raise.
 fn python_exit(marker: Option<&Path>) -> String {
     match marker {
         None => "SystemExit(\"titer sentinel\")".to_string(),
         Some(m) => format!(
-            "(open({}, \"w\").close() or SystemExit(\"titer sentinel\"))",
+            "(lambda b: b[\"open\"]({}, \"w\").close() or b[\"SystemExit\"](\"titer sentinel\"))((_ for _ in ()).gi_frame.f_builtins)",
             js_string(m)
         ),
     }
@@ -1238,7 +1240,7 @@ def g():
         let marker = Path::new("/run/m");
         let py = "def f(x):\n    if x > 1:\n        return 2\n    elif x < 0:\n        return 3\n    y = (x +\n         1)\n    return y\n";
         let (out, probed) = sentinels(Lang::Python, py, &[3, 4, 7, 8], marker).unwrap();
-        let exit = "(open(\"/run/m\", \"w\").close() or SystemExit(\"titer sentinel\"))";
+        let exit = "(lambda b: b[\"open\"](\"/run/m\", \"w\").close() or b[\"SystemExit\"](\"titer sentinel\"))((_ for _ in ()).gi_frame.f_builtins)";
         assert_eq!(
             out,
             format!(
