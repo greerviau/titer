@@ -2,6 +2,9 @@
 //!
 //! `go test` runs `TestXxx(t *testing.T)` functions from `_test.go` files, which the
 //! runner's test globs pick out; this module reads whatever file it is given.
+//!
+//! Subtest discovery reads names and scopes, not types or control flow, so it is a
+//! heuristic: a skip or a binding that only flow analysis could see can be misread.
 
 use tree_sitter::Node;
 
