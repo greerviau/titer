@@ -67,9 +67,16 @@ const missing = [
   "invalidateFile",
 ].filter((name) => typeof vitest[name] !== "function");
 if (missing.length) unsupported(`vitest has no ${missing.join(", ")}`);
+// The root project runs its own global setup even when it lists other projects.
+const projects = [
+  ...new Set([
+    ...(typeof vitest.getRootProject === "function" ? [vitest.getRootProject()] : []),
+    ...vitest.projects,
+  ]),
+];
 // A worker that outlives a run keeps the modules it loaded, and a global setup runs once
 // per vitest, so neither would see the next mutant.
-const stale = vitest.projects.find(
+const stale = projects.find(
   (p) =>
     p.config.isolate === false ||
     p.config.globalSetup?.length ||
@@ -81,8 +88,8 @@ if (stale) {
 }
 await vitest.standalone();
 log = "";
-// The config and the files it imports load once, at startup.
-const deps = vitest.projects.flatMap((p) => [
+// The root config, each project's config, and the files they import load once, at startup.
+const deps = [vitest, ...projects].flatMap((p) => [
   ...(p.vite?.config?.configFile ? [p.vite.config.configFile] : []),
   ...(p.vite?.config?.configFileDependencies ?? []),
 ]);

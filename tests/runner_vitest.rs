@@ -591,3 +591,78 @@ fn a_command_that_wraps_vitest_keeps_what_the_wrapper_sets() {
         "{second:?}"
     );
 }
+
+/// A web dir whose root config imports `settings.ts` and lists project configs.
+fn root_config_fixture(root_config: &str, test: &str) -> Fixture {
+    let repo = Fixture::new();
+    repo.write("web/package.json", "{\"type\": \"module\"}\n")
+        .write("web/settings.ts", "export const value = 1;\n")
+        .write("web/vitest.config.ts", root_config)
+        .write(
+            "web/vitest.one.config.ts",
+            "export default { define: { VALUE: 1 }, test: { name: \"one\", include: [\"*.test.ts\"] } };\n",
+        )
+        .write(
+            "web/vitest.two.config.ts",
+            "export default { define: { VALUE: 2 }, test: { name: \"two\", include: [\"*.test.ts\"] } };\n",
+        )
+        .write("web/src/math.ts", MATH)
+        .write("web/a.test.ts", test);
+    std::os::unix::fs::symlink(fixture_node_modules(), repo.path().join("web/node_modules"))
+        .unwrap();
+    repo
+}
+
+/// Starts a warm vitest with `settings.ts` at 1, sets it to 2, and checks that the warm
+/// run after that edit fails as a fresh process does.
+fn assert_settings_edit_matches_a_fresh_process(repo: &Fixture) {
+    let runner = runner();
+    let cases = vec![case(&runner, "web/a.test.ts", &[], "value", 4)];
+    let mut warm = Warm::default();
+    let first = run_warm(repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    assert_eq!(statuses(&first, &cases), [CaseResult::Passed], "{first:?}");
+
+    repo.write("web/settings.ts", "export const value = 2;\n");
+    let edited = run_warm_after(
+        repo,
+        &runner,
+        &mut warm,
+        Selection::Tests(&cases),
+        None,
+        "web/settings.ts",
+    );
+    // A fresh run after the warm one, since a global setup's output outlives its run.
+    let fresh = run(repo, &runner, Selection::Tests(&cases), true);
+
+    assert!(
+        matches!(statuses(&fresh, &cases)[0], CaseResult::Failed(_)),
+        "{fresh:?}"
+    );
+    assert_eq!(
+        statuses(&edited, &cases),
+        statuses(&fresh, &cases),
+        "{edited:?}"
+    );
+}
+
+#[test]
+fn a_file_the_root_config_imports_runs_in_a_fresh_process_once_edited() {
+    let repo = root_config_fixture(
+        "import { value } from \"./settings\";\n\nexport default {\n  test: { projects: [value === 1 ? \"./vitest.one.config.ts\" : \"./vitest.two.config.ts\"] },\n};\n",
+        "import { it, expect } from \"vitest\";\n\ndeclare const VALUE: number;\nit(\"value\", () => {\n  expect(VALUE).toBe(1);\n});\n",
+    );
+    assert_settings_edit_matches_a_fresh_process(&repo);
+}
+
+#[test]
+fn a_root_global_setup_runs_in_a_fresh_process_per_run() {
+    let repo = root_config_fixture(
+        "export default {\n  test: { globalSetup: [\"./setup.ts\"], projects: [\"./vitest.one.config.ts\"] },\n};\n",
+        "import { it, expect } from \"vitest\";\nimport { readFileSync } from \"node:fs\";\n\nit(\"value\", () => {\n  expect(readFileSync(\"value.txt\", \"utf8\")).toBe(\"1\");\n});\n",
+    );
+    repo.write(
+        "web/setup.ts",
+        "import { writeFileSync } from \"node:fs\";\nimport { value } from \"./settings\";\n\nexport default function () {\n  writeFileSync(\"value.txt\", String(value));\n}\n",
+    );
+    assert_settings_edit_matches_a_fresh_process(&repo);
+}
