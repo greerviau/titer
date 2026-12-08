@@ -6,6 +6,8 @@
 import { Writable } from "node:stream";
 import module, { createRequire } from "node:module";
 import fs, { realpathSync } from "node:fs";
+import childProcess from "node:child_process";
+import workerThreads from "node:worker_threads";
 import { createInterface } from "node:readline";
 import { join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -100,6 +102,25 @@ const patched = [
     return () => (owner[name] = original);
   }),
 );
+// A child process or a worker thread can read files that this process never sees, so a
+// startup that starts either has dependencies no one can list.
+const untracked = new Set();
+for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
+  const original = childProcess[name];
+  childProcess[name] = function (...args) {
+    untracked.add(`child_process.${name}`);
+    return original.apply(this, args);
+  };
+  patched.push(() => (childProcess[name] = original));
+}
+const OriginalWorker = workerThreads.Worker;
+workerThreads.Worker = class extends OriginalWorker {
+  constructor(...args) {
+    untracked.add("worker_threads.Worker");
+    super(...args);
+  }
+};
+patched.push(() => (workerThreads.Worker = OriginalWorker));
 module.syncBuiltinESMExports();
 let vitest;
 try {
@@ -122,6 +143,9 @@ const missing = [
   "invalidateFile",
 ].filter((name) => typeof vitest[name] !== "function");
 if (missing.length) unsupported(`vitest has no ${missing.join(", ")}`);
+if (untracked.size) {
+  unsupported(`startup ran code whose file reads cannot be tracked: ${[...untracked].join(", ")}`);
+}
 // The root project runs its own global setup even when it lists other projects.
 const projects = [
   ...new Set([
