@@ -1,0 +1,8 @@
+test process::tests::signal_helper ... ok
+test process::tests::captures_output_and_exit_code ... ok
+test process::tests::pid_alive_tracks_a_process ... ok
+test process::tests::output_returns_once_the_leader_exits_and_kills_its_descendants ... ok
+test process::tests::leftover_children_die_when_the_leader_exits ... ok
+test process::tests::an_interrupt_kills_groups_removes_dirs_and_exits ... ok
+test process::tests::timeout_kills_the_whole_group ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 137 filtered out; finished in 0.53s

@@ -1,0 +1,6 @@
+$ cargo clippy --target x86_64-pc-windows-msvc --lib --bins -- -D warnings  (worktree.rs/init symlink lines stubbed)
+    Checking titer v0.2.0 (/home/greer/.t3/worktrees/greerviau__titer/factory-e6e09110-task-2-e571c22033ed10b1)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.68s
+$ ... --lib --profile test
+    Checking titer v0.2.0 (/home/greer/.t3/worktrees/greerviau__titer/factory-e6e09110-task-2-e571c22033ed10b1)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.29s
