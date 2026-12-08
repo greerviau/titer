@@ -127,6 +127,7 @@ fn tools_list_offers_check_with_its_flags_as_arguments() {
         [
             "base",
             "only",
+            "runner",
             "budget",
             "workers",
             "mutants",

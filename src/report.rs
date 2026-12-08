@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::config::GateConfig;
 use crate::exit;
 
 /// Bumped on any breaking change to the report shape.
@@ -30,6 +31,10 @@ pub struct Report {
     pub mutants: Vec<Mutant>,
     pub crap: Vec<CrapScore>,
     pub timing: Timing,
+    /// Present on a partial report from `titer check --runner`. Its gate reports only
+    /// errors; `titer merge` decides the gate. Its `tests` hold head results when prove did
+    /// not run.
+    pub partial: Option<Partial>,
 }
 
 impl Report {
@@ -49,6 +54,7 @@ impl Report {
             mutants: Vec::new(),
             crap: Vec::new(),
             timing: Timing::default(),
+            partial: None,
         }
     }
 
@@ -64,6 +70,37 @@ impl Default for Report {
     fn default() -> Self {
         Report::new()
     }
+}
+
+/// What a partial report covers, and what the merge needs to decide the gate.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Partial {
+    /// The runners this report checked, in titer.toml order.
+    pub runners: Vec<String>,
+    /// The covered runners' changes touch supported source lines.
+    pub touches_source: bool,
+    /// The `[gate]` rules from titer.toml.
+    pub gate: GateConfig,
+    /// Where the check stopped with an error. A full check stops every runner there.
+    pub stopped: Option<Stop>,
+    /// How many of `warnings` came before the head run; a check that stops keeps only these.
+    pub warnings_before_head: usize,
+    /// Modules whose canary ran.
+    pub canaries: usize,
+    /// Modules whose canary survived: the selected tests never load them.
+    pub unloaded: Vec<String>,
+}
+
+#[derive(
+    Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+    /// A changed test fails on head.
+    Head,
+    /// Mutation could not run.
+    Mutate,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash)]

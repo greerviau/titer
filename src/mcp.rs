@@ -34,9 +34,11 @@ pub struct CheckParams {
     pub base: Option<String>,
     /// Run only these tiers.
     pub only: Option<Vec<Tier>>,
-    /// Deadline for mutation, counted from the start of the check, for example 120s or 3m.
-    /// Canary, mutant, and follow-up runs stop at it. The head and base runs keep their own
-    /// timeouts.
+    /// Check only these runners from titer.toml and return a partial report for `titer merge`.
+    pub runner: Option<Vec<String>>,
+    /// Deadline for each runner's mutation, counted from the start of its pass, for example
+    /// 120s or 3m. Canary, mutant, and follow-up runs stop at it. The head and base runs keep
+    /// their own timeouts.
     pub budget: Option<String>,
     /// Mutation workers. Defaults to a value sized from cores and memory.
     pub workers: Option<u32>,
@@ -78,6 +80,7 @@ impl CheckParams {
             workers: self.workers,
             mutants: self.mutants,
             coverage: self.coverage,
+            runners: self.runner.unwrap_or_default(),
         };
         let outputs = Outputs {
             markdown: self.markdown,
@@ -299,12 +302,14 @@ mod tests {
     #[test]
     fn arguments_map_onto_check_options() {
         let params: CheckParams = serde_json::from_value(json!({
-            "base": "main", "only": ["scan", "prove"], "budget": "2m", "workers": 3,
+            "base": "main", "only": ["scan", "prove"], "runner": ["py"], "budget": "2m",
+            "workers": 3,
         }))
         .unwrap();
         let (options, _) = params.into_options().unwrap();
         assert_eq!(options.base.as_deref(), Some("main"));
         assert_eq!(options.tiers, vec![Tier::Scan, Tier::Prove]);
+        assert_eq!(options.runners, ["py"]);
         assert_eq!(options.budget, Some(std::time::Duration::from_secs(120)));
         assert_eq!(options.workers, Some(3));
     }

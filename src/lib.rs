@@ -14,6 +14,7 @@ pub mod imports;
 pub mod init;
 pub mod lang;
 pub mod mcp;
+pub mod merge;
 pub mod mutate;
 pub mod process;
 pub mod prove;
