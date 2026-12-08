@@ -579,7 +579,7 @@ impl Gen<'_> {
                     "&&" => (Operator::SwapBoolean, "||"),
                     "||" => (Operator::SwapBoolean, "&&"),
                     // String concatenation has no `-`.
-                    "+" if go_has_string_operand(node) => return,
+                    "+" if go_is_concatenation(node, self.source) => return,
                     other => match swap_arithmetic(other) {
                         Some(s) => (Operator::SwapArithmetic, s),
                         None => return,
@@ -696,7 +696,26 @@ fn is_iota_spec(node: Node) -> bool {
     node.kind() == "const_spec" && node.child_by_field_name("value").is_some_and(uses_iota)
 }
 
-/// A Go `+` with a string literal on either side, possibly in a chain of `+`.
+/// A Go `+` in a chain of `+` that has a string literal anywhere, such as the first `+` of
+/// `a + b + "!"`, since every addition in that chain is then a concatenation.
+fn go_is_concatenation(node: Node, source: &str) -> bool {
+    let mut top = node;
+    while let Some(parent) = top.parent() {
+        let chained = match parent.kind() {
+            "parenthesized_expression" => true,
+            "binary_expression" => parent
+                .child_by_field_name("operator")
+                .is_some_and(|op| text(op, source) == "+"),
+            _ => false,
+        };
+        if !chained {
+            break;
+        }
+        top = parent;
+    }
+    go_is_string(top)
+}
+
 fn go_has_string_operand(node: Node) -> bool {
     ["left", "right"]
         .into_iter()
@@ -1195,6 +1214,7 @@ func f(xs []int, ok bool, p *int) (int, error) {
 	var grid [2 * 8][(4)]byte
 	label := "n=" + name + fmt.Sprint(total)
 	label = ("a" + name) + suffix
+	label = name + suffix + "!"
 	addr := &total
 	flag := true
 	return total % 017, nil
@@ -1203,7 +1223,7 @@ func f(xs []int, ok bool, p *int) (int, error) {
         let cands = generate(
             Lang::Go,
             source,
-            &lines(1..=36),
+            &lines(1..=40),
             &CallFilter::default(),
             &[],
         );
@@ -1229,8 +1249,8 @@ func f(xs []int, ok bool, p *int) (int, error) {
                 "26 SwapArithmetic * -> /",
                 "26 IncrementInt 2 -> 3",
                 "28 IncrementInt 4 -> 5",
-                "34 FlipBool true -> false",
-                "35 SwapArithmetic % -> *",
+                "35 FlipBool true -> false",
+                "36 SwapArithmetic % -> *",
             ]
         );
     }

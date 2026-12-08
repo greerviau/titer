@@ -33,7 +33,8 @@ pub fn find_tests(root: Node, source: &str) -> Vec<TestDef> {
     out
 }
 
-/// `Test`, or `Test` followed by a name that does not start with a lowercase letter.
+/// `go test` treats `Testing` as a helper, not a test, so the rest must not start
+/// lowercase.
 fn is_test_name(name: &str) -> bool {
     name.strip_prefix("Test")
         .is_some_and(|rest| !rest.starts_with(|c: char| c.is_lowercase()))
