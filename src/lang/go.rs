@@ -145,18 +145,29 @@ fn body_scope(body: Node) -> usize {
         .map_or(usize::MAX, |l| l.id())
 }
 
-/// Whether a declaration, short variable declaration, range clause, or type switch alias
-/// declares `t`.
+/// Whether a declaration statement or clause declares `t`. A range clause or receive
+/// with `=` assigns instead.
 fn binds(node: Node, t: &str, source: &str) -> bool {
-    let named = |n: Node| n.kind() == "identifier" && text(n, source) == t;
+    let named =
+        |n: Node| matches!(n.kind(), "identifier" | "type_identifier") && text(n, source) == t;
+    let declares = || {
+        let mut cursor = node.walk();
+        node.children(&mut cursor).any(|c| c.kind() == ":=")
+    };
     match node.kind() {
-        "short_var_declaration" | "range_clause" => node
+        "short_var_declaration" => node
             .child_by_field_name("left")
             .is_some_and(|l| children(l).into_iter().any(named)),
-        "var_declaration" | "const_declaration" | "var_spec_list" => {
+        "range_clause" | "receive_statement" => {
+            declares()
+                && node
+                    .child_by_field_name("left")
+                    .is_some_and(|l| children(l).into_iter().any(named))
+        }
+        "var_declaration" | "const_declaration" | "type_declaration" | "var_spec_list" => {
             children(node).into_iter().any(|c| binds(c, t, source))
         }
-        "var_spec" | "const_spec" => {
+        "var_spec" | "const_spec" | "type_spec" | "type_alias" => {
             let mut cursor = node.walk();
             node.children_by_field_name("name", &mut cursor).any(named)
         }
@@ -164,8 +175,8 @@ fn binds(node: Node, t: &str, source: &str) -> bool {
     }
 }
 
-/// Whether an `if`, `switch`, or `for` declares `t` in its header, which scopes `t` to
-/// the whole statement.
+/// Whether an `if`, `switch`, `for`, or `select` case declares `t` in its header, which
+/// scopes `t` to that statement or case.
 fn header_binds(node: Node, t: &str, source: &str) -> bool {
     let header = match node.kind() {
         "if_statement" | "expression_switch_statement" => node.child_by_field_name("initializer"),
@@ -183,19 +194,22 @@ fn header_binds(node: Node, t: &str, source: &str) -> bool {
                 "for_clause" => c.child_by_field_name("initializer"),
                 _ => Some(c),
             }),
+        "communication_case" => node.child_by_field_name("communication"),
         _ => None,
     };
     header.is_some_and(|h| binds(h, t, source))
 }
 
-/// A function literal with a parameter named `t`, whose `t.Run` calls belong to some other
-/// test, if the literal runs at all.
+/// A function literal with a parameter or named result `t`, whose `t.Run` calls belong to
+/// some other test, if the literal runs at all.
 fn shadows(node: Node, t: &str, source: &str) -> bool {
     node.kind() == "func_literal"
-        && node
-            .child_by_field_name("parameters")
-            .is_some_and(|params| {
-                children(params).into_iter().any(|p| {
+        && ["parameters", "result"]
+            .into_iter()
+            .filter_map(|f| node.child_by_field_name(f))
+            .filter(|l| l.kind() == "parameter_list")
+            .any(|list| {
+                children(list).into_iter().any(|p| {
                     let mut cursor = p.walk();
                     p.children_by_field_name("name", &mut cursor)
                         .any(|n| text(n, source) == t)
@@ -589,6 +603,68 @@ func TestNamed(t *testing.T) {
                 "TestNamed/unnamed callback 6-6 func 6",
                 "TestNamed/named 7-9 func 7 skip",
             ]
+        );
+    }
+
+    #[test]
+    fn every_binding_construct_scopes_its_shadow() {
+        let source = r#"package p
+
+func TestOuter(t *testing.T) {
+	{
+		t := runner{}
+		t.Run("short var", func(t *testing.T) {})
+	}
+	t.Run("after short var", func(t *testing.T) {})
+	{
+		var t runner
+		t.Run("var", func(t *testing.T) {})
+	}
+	{
+		const t = runner(0)
+		t.Run("const", func(t *testing.T) {})
+	}
+	{
+		type t = runner
+		t.Run("type", func(t *testing.T) {})
+	}
+	for _, t := range runners {
+		t.Run("range", func(t *testing.T) {})
+	}
+	for t := next(); t != nil; t = next() {
+		t.Run("for init", func(t *testing.T) {})
+	}
+	if t := pick(); t != nil {
+		t.Run("if init", func(t *testing.T) {})
+	}
+	switch t := pick(); t {
+	default:
+		t.Run("switch init", func(t *testing.T) {})
+	}
+	switch t := x.(type) {
+	case runner:
+		t.Run("type switch", func(t *testing.T) {})
+	}
+	select {
+	case t := <-others:
+		t.Run("select recv", func(t *testing.T) {})
+	case v := <-values:
+		_ = v
+		t.Run("other case", func(t *testing.T) {})
+	}
+	use(func(t runner) { t.Run("param", func(t *testing.T) {}) })
+	use(func(n int, t ...runner) { t.Run("variadic", func(t *testing.T) {}) })
+	use(func() (t runner) { t.Run("result", func(t *testing.T) {}); return })
+	t.Run("end", func(t *testing.T) {})
+}
+"#;
+        let names: Vec<String> = find_tests(Lang::Go, source, PythonStyle::Pytest)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["TestOuter", "after short var", "other case", "end"]
         );
     }
 

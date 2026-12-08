@@ -79,7 +79,10 @@ pub struct CallFilter {
 
 const LOGGER_ROOTS: &[&str] = &[
     "log", "logger", "logging", "console", "_log", "_logger", "LOG", "LOGGER", "print", "warnings",
+    "slog",
 ];
+/// Go's printing to standard output, which code uses as logging.
+const PRINT_CALLS: &[&str] = &["fmt.Print", "fmt.Printf", "fmt.Println"];
 const LOG_METHODS: &[&str] = &[
     "debug",
     "info",
@@ -106,19 +109,32 @@ impl CallFilter {
             .next()
             .unwrap_or(callee);
         let last = callee.rsplit('.').next().unwrap_or(callee);
-        if LOGGER_ROOTS.contains(&root) {
+        if LOGGER_ROOTS.contains(&root) || PRINT_CALLS.contains(&callee) {
             return true;
         }
         let receiver_is_logger = callee
             .rsplit_once('.')
             .is_some_and(|(recv, _)| recv.to_lowercase().contains("log"));
-        if receiver_is_logger && LOG_METHODS.contains(&last) {
+        if receiver_is_logger && (LOG_METHODS.contains(&last) || is_go_log_method(last)) {
             return true;
         }
         self.excluded
             .iter()
             .any(|e| e == raw || e == callee || e == last)
     }
+}
+
+/// An exported Go logger method such as `Info`, `Errorf`, `Debugw`, or `WarnContext`.
+fn is_go_log_method(name: &str) -> bool {
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let known = |b: &str| LOG_METHODS.contains(&b) || b == "print";
+    known(&lower)
+        || ["context", "ln", "f", "w"]
+            .into_iter()
+            .any(|suffix| lower.strip_suffix(suffix).is_some_and(known))
 }
 
 /// Rewrites string-literal subscripts such as `logger['info']` as `logger.info`, so bracket
@@ -628,9 +644,7 @@ impl Gen<'_> {
                 let callee = text(func, self.source);
                 if callee == "panic" {
                     self.push(node, Operator::RemoveRaise, ";");
-                } else if !matches!(callee, "fmt.Print" | "fmt.Printf" | "fmt.Println")
-                    && !self.calls.skips(callee)
-                {
+                } else if !self.calls.skips(callee) {
                     self.push(node, Operator::RemoveCall, ";");
                 }
             }
@@ -1206,6 +1220,9 @@ func f(xs []int, ok bool, p *int) (int, error) {
 	}
 	fmt.Println("checked")
 	log.Printf("x")
+	slog.Info("hello")
+	s.logger.Infof("n=%d", 1)
+	fmt.Fprintln(w, "out")
 	save(xs)
 	total := xs[0] + 1 - *p*2
 	total++
@@ -1223,7 +1240,7 @@ func f(xs []int, ok bool, p *int) (int, error) {
         let cands = generate(
             Lang::Go,
             source,
-            &lines(1..=40),
+            &lines(1..=45),
             &CallFilter::default(),
             &[],
         );
@@ -1241,16 +1258,18 @@ func f(xs []int, ok bool, p *int) (int, error) {
                 "20 NegateIf err != nil -> !(err != nil)",
                 "20 SwapComparison != -> ==",
                 "21 RemoveRaise panic(err) -> ;",
-                "25 RemoveCall save(xs) -> ;",
-                "26 IncrementInt 0 -> 1",
-                "26 SwapArithmetic + -> -",
                 "26 IncrementInt 1 -> 2",
-                "26 SwapArithmetic - -> +",
-                "26 SwapArithmetic * -> /",
-                "26 IncrementInt 2 -> 3",
-                "28 IncrementInt 4 -> 5",
-                "35 FlipBool true -> false",
-                "36 SwapArithmetic % -> *",
+                "27 RemoveCall fmt.Fprintln(w, \"out\") -> ;",
+                "28 RemoveCall save(xs) -> ;",
+                "29 IncrementInt 0 -> 1",
+                "29 SwapArithmetic + -> -",
+                "29 IncrementInt 1 -> 2",
+                "29 SwapArithmetic - -> +",
+                "29 SwapArithmetic * -> /",
+                "29 IncrementInt 2 -> 3",
+                "31 IncrementInt 4 -> 5",
+                "38 FlipBool true -> false",
+                "39 SwapArithmetic % -> *",
             ]
         );
     }
@@ -1497,6 +1516,25 @@ func f(xs []int, ok bool, p *int) (int, error) {
             "this.store['put']",
             "handlers[\"info\"]",
             "handlers[labels[\"login\"]][\"info\"]",
+        ] {
+            assert!(!filter.skips(callee), "{callee}");
+        }
+        for callee in [
+            "slog.Info",
+            "slog.Default().InfoContext",
+            "s.logger.Errorf",
+            "logger.Debugw",
+            "log.Printf",
+            "s.log.Println",
+            "fmt.Println",
+        ] {
+            assert!(filter.skips(callee), "{callee}");
+        }
+        for callee in [
+            "fmt.Fprintf",
+            "s.store.Put",
+            "catalog.Render",
+            "s.metrics.Infof",
         ] {
             assert!(!filter.skips(callee), "{callee}");
         }
