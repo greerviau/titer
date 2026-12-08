@@ -94,6 +94,15 @@ fn find_subtests(
     out: &mut Vec<TestDef>,
 ) {
     for child in children(node) {
+        // A statement that declares `t` ends the test's `t` for the rest of its block, and a
+        // header that declares one, as in `for t := range xs`, ends it for its statement.
+        if header_binds(child, t, source) {
+            continue;
+        }
+        if binds(child, t, source) {
+            find_subtests(child, t, source, suite, skip, out);
+            return;
+        }
         if let Some((name, func, inner_t)) = subtest(child, t, source) {
             let body = func.child_by_field_name("body");
             let skip = skip || body.is_some_and(|b| skips_at_top(b, inner_t, source));
@@ -112,6 +121,49 @@ fn find_subtests(
             find_subtests(child, t, source, suite, skip, out);
         }
     }
+}
+
+/// Whether a declaration, short variable declaration, range clause, or type switch alias
+/// declares `t`.
+fn binds(node: Node, t: &str, source: &str) -> bool {
+    let named = |n: Node| n.kind() == "identifier" && text(n, source) == t;
+    match node.kind() {
+        "short_var_declaration" | "range_clause" => node
+            .child_by_field_name("left")
+            .is_some_and(|l| children(l).into_iter().any(named)),
+        "var_declaration" | "const_declaration" | "var_spec_list" => {
+            children(node).into_iter().any(|c| binds(c, t, source))
+        }
+        "var_spec" | "const_spec" => {
+            let mut cursor = node.walk();
+            node.children_by_field_name("name", &mut cursor).any(named)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an `if`, `switch`, or `for` declares `t` in its header, which scopes `t` to
+/// the whole statement.
+fn header_binds(node: Node, t: &str, source: &str) -> bool {
+    let header = match node.kind() {
+        "if_statement" | "expression_switch_statement" => node.child_by_field_name("initializer"),
+        "type_switch_statement" => {
+            let alias = node.child_by_field_name("alias");
+            if alias.is_some_and(|a| children(a).into_iter().any(|n| text(n, source) == t)) {
+                return true;
+            }
+            node.child_by_field_name("initializer")
+        }
+        "for_statement" => children(node)
+            .into_iter()
+            .find(|c| matches!(c.kind(), "for_clause" | "range_clause"))
+            .and_then(|c| match c.kind() {
+                "for_clause" => c.child_by_field_name("initializer"),
+                _ => Some(c),
+            }),
+        _ => None,
+    };
+    header.is_some_and(|h| binds(h, t, source))
 }
 
 /// A function literal with a parameter named `t`, whose `t.Run` calls belong to some other
@@ -437,6 +489,40 @@ func TestMain(m *testing.M) {}
             .map(|t| t.name)
             .collect();
         assert_eq!(names, vec!["TestOuter"]);
+    }
+
+    #[test]
+    fn local_declarations_shadow_the_test_t() {
+        let source = r#"package p
+
+func TestOuter(t *testing.T) {
+	{
+		t := runner{}
+		t.Run("not a test", func(t *testing.T) {})
+	}
+	for _, t := range runners {
+		t.Run("loop", func(t *testing.T) {})
+	}
+	if t := pick(); t != nil {
+		t.Run("if", func(t *testing.T) {})
+	}
+	switch t := x.(type) {
+	case runner:
+		t.Run("switch", func(t *testing.T) {})
+	}
+	t.Run("real", func(t *testing.T) {
+		var t, u = other(), 1
+		t.Run("after var", func(t *testing.T) {})
+	})
+	t := runner{}
+	t.Run("after short var", func(t *testing.T) {})
+}
+"#;
+        let names: Vec<String> = find_tests(Lang::Go, source, PythonStyle::Pytest)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, vec!["TestOuter", "real"]);
     }
 
     #[test]
