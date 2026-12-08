@@ -478,6 +478,39 @@ fn a_sentinel_whose_setup_an_audit_hook_denies_still_sends_its_mutants_to_run() 
     assert_eq!(killed, on_line(&without, 2), "{report:#}");
 }
 
+/// A module that defines `_titer_sentinel` itself, run through exec by a test that catches
+/// every SystemExit.
+fn colliding_helper_repo(python: &str) -> Fixture {
+    let repo = Fixture::new();
+    let module = |body: &str| {
+        format!("def _titer_sentinel():\n    return SystemExit()\n\n\ndef f(x):\n    {body}\n")
+    };
+    repo.write(
+        "titer.toml",
+        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
+    )
+    .write("app.py", &module("return x"));
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.py", &module("return x * 2")).write(
+        "test_app.py",
+        "import pathlib\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    try:\n        assert ns[\"f\"](3) == 6\n    except SystemExit:\n        pass\n",
+    );
+    repo
+}
+
+#[test]
+fn a_sentinel_marks_its_run_in_a_module_that_defines_a_name_like_its_helper() {
+    let without = check(&colliding_helper_repo(&fixture_python()));
+
+    let report = check(&colliding_helper_repo(&fixture_python_with_coverage()));
+
+    let killed = on_line(&report, 6);
+    assert_eq!(killed.len(), 3, "{report:#}");
+    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
+    assert_eq!(killed, on_line(&without, 6), "{report:#}");
+}
+
 /// A module with its own `Reflect` and `globalThis`, run through `new Function` by
 /// a test that catches the sentinel's Error.
 fn shadowing_vitest_repo() -> Fixture {

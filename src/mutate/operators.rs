@@ -750,7 +750,7 @@ fn marked_sentinel(lang: Lang, source: &str, line: u32, marker: Option<&Path>) -
     let raise = match lang {
         // SystemExit is not an Exception, so `except Exception` in the code under test
         // cannot swallow the sentinel; pytest and unittest both report it as a failure.
-        Lang::Python => format!("raise {}", python_exit(marker)),
+        Lang::Python => format!("raise {}", python_exit(source, marker)),
         Lang::TypeScript | Lang::Tsx => ts_throw(marker),
         // A panic can be caught or expected by `#[should_panic]`, and an abort cannot. The
         // `if true` keeps the code after it reachable, so no unreachable-code lint fires.
@@ -806,7 +806,7 @@ pub fn sentinels(
         out.replace_range(*start..*end, replacement);
     }
     if lang == Lang::Python {
-        out = python_sentinel_helper(&out, marker);
+        out = python_sentinel_helper(&out, &python_helper_name(source, marker), marker);
     }
     let had_errors = lang.parse(source).is_none_or(|t| t.root_node().has_error());
     let parses = lang.parse(&out).is_some_and(|t| !t.root_node().has_error());
@@ -819,25 +819,40 @@ pub fn sentinels(
 }
 
 /// The exception a Python sentinel raises, as an expression. With a marker it calls the
-/// helper that [`python_sentinel_helper`] defines, which never returns.
-fn python_exit(marker: Option<&Path>) -> String {
+/// helper that [`python_sentinel_helper`] defines for `source`, which never returns.
+fn python_exit(source: &str, marker: Option<&Path>) -> String {
     match marker {
         None => "SystemExit(\"titer sentinel\")".to_string(),
-        Some(_) => format!("{PYTHON_SENTINEL}()"),
+        Some(m) => format!("{}()", python_helper_name(source, m)),
     }
 }
 
-const PYTHON_SENTINEL: &str = "_titer_sentinel";
+/// The name of the sentinel helper for `marker` in `source`: one that `source` never spells,
+/// so the module cannot bind it. The marker path, unique to the run, seeds it.
+fn python_helper_name(source: &str, marker: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    marker.hash(&mut hasher);
+    let mut seed = hasher.finish();
+    loop {
+        let name = format!("_titer_sentinel_{seed:016x}");
+        if !source.contains(&name) {
+            return name;
+        }
+        seed = seed.wrapping_add(1);
+    }
+}
 
 /// `source` with the helper that marked Python sentinels call, after any `from __future__`
 /// imports. The helper binds `os` when the module loads, before the module can bind names
 /// of its own, writes `marker` with `os.open`, and then ends the process with `os._exit`
 /// whether or not the write raised. No test can catch that exit, and no audit hook sees it,
-/// so any failure in the sentinel fails the run and its mutants run as usual.
-fn python_sentinel_helper(source: &str, marker: &Path) -> String {
+/// so any failure in the sentinel fails the run and its mutants run as usual. `name` comes
+/// from [`python_helper_name`] for the text before any sentinel went in.
+fn python_sentinel_helper(source: &str, name: &str, marker: &Path) -> String {
     let at = python_after_future_imports(source);
     format!(
-        "{}def {PYTHON_SENTINEL}(_os=__import__(\"os\")):\n    try:\n        _os.close(_os.open({}, _os.O_WRONLY | _os.O_CREAT))\n    finally:\n        _os._exit(70)\n{}",
+        "{}def {name}(_os=__import__(\"os\")):\n    try:\n        _os.close(_os.open({}, _os.O_WRONLY | _os.O_CREAT))\n    finally:\n        _os._exit(70)\n{}",
         &source[..at],
         js_string(marker),
         &source[at..]
@@ -989,7 +1004,10 @@ fn else_if_sentinel(
     let probe = match lang {
         // SystemExit, as in the statement sentinel, so `except Exception` cannot swallow
         // it. A generator's throw raises it directly, so a test that stubs sys.exit cannot.
-        Lang::Python => format!("(_ for _ in ()).throw({}) or ({cond})", python_exit(marker)),
+        Lang::Python => format!(
+            "(_ for _ in ()).throw({}) or ({cond})",
+            python_exit(source, marker)
+        ),
         // A comma expression keeps the condition's value and its type narrowing. The probe
         // returns normally in the type checker's view, so the branch stays reachable, and
         // its test cannot be shadowed by a local name.
@@ -1285,8 +1303,12 @@ def g():
         let marker = Path::new("/run/m");
         let py = "def f(x):\n    if x > 1:\n        return 2\n    elif x < 0:\n        return 3\n    y = (x +\n         1)\n    return y\n";
         let (out, probed) = sentinels(Lang::Python, py, &[3, 4, 7, 8], marker).unwrap();
-        let exit = "_titer_sentinel()";
-        let helper = "def _titer_sentinel(_os=__import__(\"os\")):\n    try:\n        _os.close(_os.open(\"/run/m\", _os.O_WRONLY | _os.O_CREAT))\n    finally:\n        _os._exit(70)\n";
+        let name = python_helper_name(py, marker);
+        assert!(name.starts_with("_titer_sentinel_"), "{name}");
+        let exit = format!("{name}()");
+        let helper = format!(
+            "def {name}(_os=__import__(\"os\")):\n    try:\n        _os.close(_os.open(\"/run/m\", _os.O_WRONLY | _os.O_CREAT))\n    finally:\n        _os._exit(70)\n"
+        );
         assert_eq!(
             out,
             format!(
