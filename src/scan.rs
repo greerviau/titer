@@ -299,7 +299,7 @@ fn file_markers(lang: Lang) -> Vec<(&'static Regex, &'static str)> {
             &TS_SUITE_ONLY,
             "describe.only, which skips every other suite in the file",
         )],
-        Lang::Rust => Vec::new(),
+        Lang::Rust | Lang::Go => Vec::new(),
     }
 }
 
@@ -395,6 +395,8 @@ fn assertions_in(lang: Lang, source: &str) -> Vec<Assertion<'_>> {
                 }
                 rust_assertion(node, source)
             }
+            // Go tests check with `t.Error` and `t.Fatal` calls, which the scan does not read.
+            Lang::Go => None,
         };
         out.extend(found);
         let mut cursor = node.walk();

@@ -67,13 +67,13 @@ Read the failure message of each proven test and check that it is the behavior t
 - removed `not` and `!`
 - `return None` and `return undefined`
 - removed calls (never logging calls)
-- removed raise and throw, and in Rust removed `panic!` and `return Err(...)`
+- removed raise and throw, in Rust removed `panic!` and `return Err(...)`, and in Go removed `panic(...)` and a `return` of `errors.New(...)` or `fmt.Errorf(...)`
 - negated `if`
 - JSX attributes set to undefined
 
 The head-green changed tests run against each mutant in parallel workers. If the change has no changed tests, the whole suite runs instead.
 
-Before any mutant, a canary raises at the top of a changed module, unless the head run's coverage (below) shows code of that module that ran from the head worktree, which shows the same thing the canary would. Just before it raises, it writes a marker file. The canary must be killed, or leave its marker: a test that imports the module inside `try` and falls back on failure swallows the raise, but the marker shows the module loaded. A canary that survives without a marker shows that the selected tests never load that module, so its mutants are `not_executed`. When that holds for every module and coverage confirms none, the worktree is not loading the code titer mutates, for example because of an editable install, and the check exits 2. Code that runs outside Node, such as vitest browser mode, cannot write the marker. A Rust module runs no code when it loads, so its canary is a `compile_error!` instead, and a build that fails counts as killed.
+Before any mutant, a canary raises at the top of a changed module, unless the head run's coverage (below) shows code of that module that ran from the head worktree, which shows the same thing the canary would. Just before it raises, it writes a marker file. The canary must be killed, or leave its marker: a test that imports the module inside `try` and falls back on failure swallows the raise, but the marker shows the module loaded. A canary that survives without a marker shows that the selected tests never load that module, so its mutants are `not_executed`. When that holds for every module and coverage confirms none, the worktree is not loading the code titer mutates, for example because of an editable install, and the check exits 2. Code that runs outside Node, such as vitest browser mode, cannot write the marker. A Rust module runs no code when it loads, so its canary is a `compile_error!` instead. A Go canary is a compile error too, a mistyped `var`, since writing a marker would need an `os` import that can clash with the file's own. A build that fails counts as killed.
 
 When the check runs the mutate tier, the head run of the changed tests also records which lines they execute in the source files that have generated one-line mutants, with the runner's coverage tool and the repo's own command:
 
@@ -96,7 +96,7 @@ A mutant whose code also appears in the base lines its hunk replaces gets `uncha
 
 Each survivor gets two follow-up runs:
 
-1. Unless coverage shows that the changed tests run the line's statement, titer inserts a sentinel raise before it. Where coverage shows it runs, the survivor stays `survived` without this run. On a line of an `elif` or `else if` condition that shares its lines with no other code, the sentinel goes inside the condition instead, so it raises only when a test evaluates that condition. A condition line that cannot take the probe gets no sentinel, such as a Rust `else if let` or a line that also holds an earlier branch, and neither does a line that starts with `}`, since a sentinel there would land in the previous arm. In Rust the sentinel is `std::process::abort()`, which `#[should_panic]` and `catch_unwind` cannot catch. If no test fails, the outcome is `not_executed`: nothing runs the line.
+1. Unless coverage shows that the changed tests run the line's statement, titer inserts a sentinel raise before it. Where coverage shows it runs, the survivor stays `survived` without this run. On a line of an `elif` or `else if` condition that shares its lines with no other code, the sentinel goes inside the condition instead, so it raises only when a test evaluates that condition. A condition line that cannot take the probe gets no sentinel, such as a Rust `else if let` or a line that also holds an earlier branch, and neither does a line that starts with `}`, since a sentinel there would land in the previous arm. In Rust the sentinel is `std::process::abort()`, which `#[should_panic]` and `catch_unwind` cannot catch. In Go it is a `panic`. If no test fails, the outcome is `not_executed`: nothing runs the line.
 2. titer reruns the whole changed test files. If another test kills the mutant, the outcome is `caught_by_other`.
 
 Mutant outcomes are `killed`, `timed_out`, `survived`, `not_executed`, `caught_by_other`, `not_run` (the budget ran out first), and `no_result`.

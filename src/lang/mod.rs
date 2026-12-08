@@ -1,6 +1,7 @@
-//! Source parsing with tree-sitter: Python, Rust, TypeScript, and TSX (which also covers
-//! JavaScript and JSX).
+//! Source parsing with tree-sitter: Python, Rust, Go, TypeScript, and TSX (which also
+//! covers JavaScript and JSX).
 
+pub mod go;
 pub mod python;
 pub mod refs;
 pub mod rust;
@@ -15,6 +16,7 @@ pub enum Lang {
     /// TSX, also used for JavaScript and JSX files.
     Tsx,
     Rust,
+    Go,
 }
 
 impl Lang {
@@ -26,6 +28,7 @@ impl Lang {
             "ts" | "mts" | "cts" => Some(Lang::TypeScript),
             "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Lang::Tsx),
             "rs" => Some(Lang::Rust),
+            "go" => Some(Lang::Go),
             _ => None,
         }
     }
@@ -46,6 +49,7 @@ impl Lang {
             Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Lang::Go => tree_sitter_go::LANGUAGE.into(),
         };
         parser.set_language(&language).ok()?;
         parser.parse(source, None)
@@ -55,17 +59,18 @@ impl Lang {
 /// A test function, method, or `it`/`test` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestDef {
-    /// Enclosing classes or `describe` titles, outermost first.
+    /// Enclosing classes, `describe` titles, or Go tests that run the subtest, outermost
+    /// first.
     pub suite: Vec<String>,
     pub name: String,
     /// 1-based first line, including decorators.
     pub line: u32,
     pub end_line: u32,
     /// The line the runner reports for the test: the `def` line in Python, the call's first
-    /// line in TypeScript, the `fn` line in Rust.
+    /// line in TypeScript, the `fn` line in Rust, the `func` line in Go.
     pub report_line: u32,
-    /// Statically skipped: `it.skip`, `it.todo`, `xit`, inside `describe.skip`, or Rust's
-    /// `#[ignore]`.
+    /// Statically skipped: `it.skip`, `it.todo`, `xit`, inside `describe.skip`, Rust's
+    /// `#[ignore]`, or a Go test that opens with `t.Skip`, or is inside one that does.
     pub skip: bool,
     /// Rust only: a macro such as `rstest` expands the test into a module of cases.
     pub parametrized: bool,
@@ -77,7 +82,8 @@ pub struct TestDef {
 /// A function, method, or named arrow function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDef {
-    /// The name qualified by enclosing classes and functions, joined with `.`.
+    /// The name qualified by enclosing classes and functions, or by a Go method's receiver
+    /// type, joined with `.`.
     pub name: String,
     pub line: u32,
     pub end_line: u32,
@@ -106,6 +112,7 @@ pub fn find_tests(lang: Lang, source: &str, style: PythonStyle) -> Vec<TestDef> 
         Lang::Python => python::find_tests(tree.root_node(), source, style),
         Lang::TypeScript | Lang::Tsx => ts::find_tests(tree.root_node(), source),
         Lang::Rust => rust::find_tests(tree.root_node(), source),
+        Lang::Go => go::find_tests(tree.root_node(), source),
     }
 }
 
@@ -120,6 +127,7 @@ pub fn find_functions(lang: Lang, source: &str) -> Vec<FunctionDef> {
             ts::find_functions(tree.root_node(), source, &mut Vec::new(), &mut out)
         }
         Lang::Rust => rust::find_functions(tree.root_node(), source, &mut Vec::new(), &mut out),
+        Lang::Go => go::find_functions(tree.root_node(), source, &mut out),
     }
     out
 }
@@ -168,6 +176,7 @@ mod tests {
         assert_eq!(Lang::of("a.tsx"), Some(Lang::Tsx));
         assert_eq!(Lang::of("a.js"), Some(Lang::Tsx));
         assert_eq!(Lang::of("src/lib.rs"), Some(Lang::Rust));
+        assert_eq!(Lang::of("pkg/server_test.go"), Some(Lang::Go));
         assert_eq!(Lang::of("Makefile"), None);
     }
 }

@@ -51,12 +51,15 @@ const RS_FUNCTIONS: &[&str] = &[
     "mod_item",
 ];
 
+const GO_FUNCTIONS: &[&str] = &["function_declaration", "method_declaration", "func_literal"];
+
 fn decisions(lang: Lang, node: Node, source: &str, top: bool) -> u32 {
     let kind = node.kind();
     let nested = match lang {
         Lang::Python => PY_FUNCTIONS,
         Lang::TypeScript | Lang::Tsx => TS_FUNCTIONS,
         Lang::Rust => RS_FUNCTIONS,
+        Lang::Go => GO_FUNCTIONS,
     };
     // The decorated definition wraps the function itself; only deeper functions are nested.
     let wrapped = node
@@ -68,6 +71,16 @@ fn decisions(lang: Lang, node: Node, source: &str, top: bool) -> u32 {
     let own = if lang == Lang::Rust {
         match kind {
             "if_expression" | "for_expression" | "while_expression" | "match_arm" => 1,
+            "binary_expression" => node
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(&source[op.byte_range()], "&&" | "||"))
+                as u32,
+            _ => 0,
+        }
+    } else if lang == Lang::Go {
+        match kind {
+            "if_statement" | "for_statement" | "expression_case" | "type_case"
+            | "communication_case" => 1,
             "binary_expression" => node
                 .child_by_field_name("operator")
                 .is_some_and(|op| matches!(&source[op.byte_range()], "&&" | "||"))
@@ -194,6 +207,14 @@ mod tests {
         let functions = find_functions(Lang::TypeScript, ts);
         // case, case, ??, &&, ternary: 5, plus 1.
         assert_eq!(complexity(Lang::TypeScript, ts, &functions[0]), 6);
+    }
+
+    #[test]
+    fn go_complexity_counts_branches_cases_and_logical_operators() {
+        let go = "package p\n\nfunc (s *S) f(x int, ch chan int) int {\n\tif x > 0 || x < -9 {\n\t\tfor i := 0; i < x; i++ {\n\t\t\tswitch i {\n\t\t\tcase 1:\n\t\t\tdefault:\n\t\t\t}\n\t\t}\n\t}\n\tselect {\n\tcase <-ch:\n\t}\n\tg := func() bool { return x > 1 && x < 5 }\n\t_ = g\n\treturn x\n}\n";
+        let functions = find_functions(Lang::Go, go);
+        // if, ||, for, case, select case: 5, plus 1; the literal's && is its own.
+        assert_eq!(complexity(Lang::Go, go, &functions[0]), 6);
     }
 
     #[test]

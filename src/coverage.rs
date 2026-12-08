@@ -266,7 +266,7 @@ pub fn blind_spots(lang: Lang) -> Option<(String, &'static [&'static str])> {
                 "*package.json",
             ],
         )),
-        Lang::Rust => None,
+        Lang::Rust | Lang::Go => None,
     }
 }
 

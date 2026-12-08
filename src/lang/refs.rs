@@ -329,6 +329,7 @@ fn is_block(lang: Lang, kind: &str) -> bool {
             matches!(kind, "program" | "statement_block" | "class_body")
         }
         Lang::Rust => matches!(kind, "source_file" | "declaration_list" | "block"),
+        Lang::Go => matches!(kind, "source_file" | "block" | "statement_list"),
     }
 }
 
@@ -489,6 +490,15 @@ fn declaration<'a>(
                     .collect();
             }
         }
+        (Lang::Go, "function_declaration" | "method_declaration") => {
+            kind = Kind::Function;
+            name_field(&mut names);
+        }
+        (Lang::Go, "type_spec" | "type_alias") => name_field(&mut names),
+        (Lang::Go, "const_spec" | "var_spec") => {
+            let mut cursor = node.walk();
+            names.extend(node.children_by_field_name("name", &mut cursor));
+        }
         _ => return None,
     }
     if names.is_empty() {
@@ -556,8 +566,10 @@ fn reference(lang: Lang, node: Node, source: &str) -> Option<Use> {
         )
         .then_some(Use::Name),
         // A method call names its method with a field identifier.
-        Lang::Rust => matches!(kind, "identifier" | "type_identifier" | "field_identifier")
-            .then_some(Use::Name),
+        Lang::Rust | Lang::Go => {
+            matches!(kind, "identifier" | "type_identifier" | "field_identifier")
+                .then_some(Use::Name)
+        }
         Lang::Python => (kind == "identifier")
             .then(|| python_use(node, source))
             .flatten(),
@@ -768,6 +780,53 @@ mod tests {
         assert_eq!(names(&[17]), vec!["probe"]);
         // The code under test is not test data.
         assert!(names(&[2]).is_empty());
+    }
+
+    #[test]
+    fn go_tables_and_helpers_count() {
+        let source = r#"package calc
+
+var cases = []struct{ in, want int }{
+	{1, 1},
+}
+
+const limit = 5
+
+func helper() int { return limit }
+
+func TestTable(t *testing.T) {
+	for _, c := range cases {
+		t.Run("case", func(t *testing.T) {})
+	}
+}
+
+func TestHelper(t *testing.T) {
+	if helper() != 5 {
+		t.Fatal("x")
+	}
+}
+"#;
+        assert_eq!(reading(Lang::Go, source, &[4]), vec!["TestTable"]);
+        assert_eq!(reading(Lang::Go, source, &[7]), vec!["TestHelper"]);
+    }
+
+    #[test]
+    fn a_changed_go_helper_method_changes_its_callers() {
+        let source = r#"package calc
+
+type helper struct{}
+
+func (h helper) value() int { return 5 }
+
+func TestHelper(t *testing.T) {
+	if (helper{}).value() != 5 {
+		t.Fatal("x")
+	}
+}
+
+func TestOther(t *testing.T) {}
+"#;
+        assert_eq!(reading(Lang::Go, source, &[5]), vec!["TestHelper"]);
     }
 
     #[test]
