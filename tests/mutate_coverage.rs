@@ -511,6 +511,36 @@ fn a_sentinel_marks_its_run_in_a_module_that_defines_a_name_like_its_helper() {
     assert_eq!(killed, on_line(&without, 6), "{report:#}");
 }
 
+/// A test that runs app.py's text through exec while `__import__` refuses `os`, and catches
+/// the ImportError.
+fn blocked_import_repo(python: &str) -> Fixture {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
+    )
+    .write("app.py", "def f(x):\n    return x\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.py", "def f(x):\n    return x * 2\n").write(
+        "test_app.py",
+        "import builtins\nimport pathlib\n\nimport app\n\n\ndef test_f(monkeypatch):\n    original = builtins.__import__\n\n    def restricted(name, *args, **kwargs):\n        if name == \"os\":\n            raise ImportError(\"os is unavailable\")\n        return original(name, *args, **kwargs)\n\n    text = pathlib.Path(app.__file__).read_text()\n    ns = {}\n    with monkeypatch.context() as m:\n        m.setattr(builtins, \"__import__\", restricted)\n        try:\n            exec(text, ns)\n            assert ns[\"f\"](3) == 6\n        except ImportError:\n            pass\n",
+    );
+    repo
+}
+
+#[test]
+fn a_sentinel_whose_helper_cannot_import_os_still_sends_its_mutants_to_run() {
+    let without = check(&blocked_import_repo(&fixture_python()));
+
+    let report = check(&blocked_import_repo(&fixture_python_with_coverage()));
+
+    let killed = on_line(&report, 2);
+    assert_eq!(killed.len(), 3, "{report:#}");
+    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
+    assert_eq!(killed, on_line(&without, 2), "{report:#}");
+}
+
 /// A module with its own `Reflect` and `globalThis`, run through `new Function` by
 /// a test that catches the sentinel's Error.
 fn shadowing_vitest_repo() -> Fixture {
@@ -621,8 +651,8 @@ fn code_run_through_exec_with_its_own_builtins_still_kills() {
     assert_eq!(killed, on_line(&without, 2), "{report:#}");
 }
 
-/// A test that runs app.py's text through exec while an audit hook denies every write, and
-/// catches what a sentinel raises there.
+/// A test that runs app.py's text through exec while an audit hook denies every open for
+/// writing, through `open` or `os.open`, and catches what a sentinel raises there.
 fn denied_write_repo(python: &str) -> Fixture {
     let repo = Fixture::new();
     repo.write(
@@ -634,7 +664,7 @@ fn denied_write_repo(python: &str) -> Fixture {
     repo.git(&["checkout", "-q", "-b", "fix"]);
     repo.write("app.py", "def f(x):\n    return x * 2\n").write(
         "test_app.py",
-        "import pathlib\nimport sys\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    active = [True]\n\n    def deny(event, args):\n        if active[0] and event == \"open\" and args[1] == \"w\":\n            raise PermissionError(\"denied\")\n\n    sys.addaudithook(deny)\n    try:\n        assert ns[\"f\"](3) == 6\n    except (SystemExit, PermissionError):\n        pass\n    finally:\n        active[0] = False\n",
+        "import os\nimport pathlib\nimport sys\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    active = [True]\n\n    def deny(event, args):\n        if not active[0] or event != \"open\":\n            return\n        mode, flags = args[1], args[2]\n        if mode is None and flags & (os.O_WRONLY | os.O_RDWR) or mode and set(mode) & set(\"wax+\"):\n            raise PermissionError(\"denied\")\n\n    sys.addaudithook(deny)\n    try:\n        assert ns[\"f\"](3) == 6\n    except (SystemExit, PermissionError):\n        pass\n    finally:\n        active[0] = False\n",
     );
     repo
 }

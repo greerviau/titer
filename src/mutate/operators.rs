@@ -844,17 +844,26 @@ fn python_helper_name(source: &str, marker: &Path) -> String {
 }
 
 /// `source` with the helper that marked Python sentinels call, after any `from __future__`
-/// imports. The helper binds `os` when the module loads, before the module can bind names
-/// of its own, writes `marker` with `os.open`, and then ends the process with `os._exit`
-/// whether or not the write raised. No test can catch that exit, and no audit hook sees it,
-/// so any failure in the sentinel fails the run and its mutants run as usual. `name` comes
-/// from [`python_helper_name`] for the text before any sentinel went in.
+/// imports. When the module loads, the helper binds `os.open`, `os.close`, and `os._exit`,
+/// before the module can bind names of its own. When called, it writes `marker` and then
+/// ends the process with `os._exit`, which no test can catch and no audit hook sees. If
+/// binding them fails, or `_exit` returns or raises, the process spins in a loop that
+/// swallows every exception until the run times out. So no failure in the helper lets the
+/// run pass, and its mutants run as usual. `name` comes from [`python_helper_name`] for the
+/// text before any sentinel went in.
 fn python_sentinel_helper(source: &str, name: &str, marker: &Path) -> String {
     let at = python_after_future_imports(source);
+    let spin = |indent: &str| {
+        format!(
+            "{indent}while True:\n{indent}    try:\n{indent}        while True:\n{indent}            pass\n{indent}    except BaseException:\n{indent}        pass\n"
+        )
+    };
     format!(
-        "{}def {name}(_os=__import__(\"os\")):\n    try:\n        _os.close(_os.open({}, _os.O_WRONLY | _os.O_CREAT))\n    finally:\n        _os._exit(70)\n{}",
+        "{}try:\n    def {name}(_o=__import__(\"os\").open, _c=__import__(\"os\").close, _f=__import__(\"os\").O_WRONLY | __import__(\"os\").O_CREAT, _e=__import__(\"os\")._exit):\n        try:\n            _c(_o({}, _f))\n        finally:\n            try:\n                _e(70)\n            finally:\n{}except BaseException:\n{}{}",
         &source[..at],
         js_string(marker),
+        spin("                "),
+        spin("    "),
         &source[at..]
     )
 }
@@ -1306,9 +1315,12 @@ def g():
         let name = python_helper_name(py, marker);
         assert!(name.starts_with("_titer_sentinel_"), "{name}");
         let exit = format!("{name}()");
-        let helper = format!(
-            "def {name}(_os=__import__(\"os\")):\n    try:\n        _os.close(_os.open(\"/run/m\", _os.O_WRONLY | _os.O_CREAT))\n    finally:\n        _os._exit(70)\n"
+        let helper = python_sentinel_helper("", &name, marker);
+        assert!(
+            helper.starts_with("try:\n    def _titer_sentinel_"),
+            "{helper}"
         );
+        assert!(helper.contains("_o(\"/run/m\", _f)"), "{helper}");
         assert_eq!(
             out,
             format!(
