@@ -138,7 +138,7 @@ fn subtest<'t, 'a>(
     Some((name, func, inner_t))
 }
 
-/// The method name of a call such as `t.Run(...)` whose receiver is the identifier `t`.
+/// Only calls on the enclosing test's own `t` register subtests under it.
 fn method_on<'a>(call: Node, t: &str, source: &'a str) -> Option<&'a str> {
     let callee = call.child_by_field_name("function")?;
     if callee.kind() != "selector_expression" {
@@ -151,16 +151,66 @@ fn method_on<'a>(call: Node, t: &str, source: &'a str) -> Option<&'a str> {
     Some(text(callee.child_by_field_name("field")?, source))
 }
 
-/// The value of an interpreted or raw string literal without escapes to decode.
+/// The value of an interpreted or raw string literal. Go drops carriage returns from raw
+/// strings.
 fn string_literal(node: Node, source: &str) -> Option<String> {
     let raw = text(node, source);
     match node.kind() {
-        "raw_string_literal" => Some(raw.trim_matches('`').to_string()),
-        "interpreted_string_literal" if !raw.contains('\\') => {
-            Some(raw.trim_matches('"').to_string())
-        }
+        "raw_string_literal" => Some(raw.get(1..raw.len() - 1)?.replace('\r', "")),
+        "interpreted_string_literal" => unescape(raw.get(1..raw.len() - 1)?),
         _ => None,
     }
+}
+
+/// Decodes Go escapes; None for an invalid escape or bytes that are not UTF-8.
+fn unescape(body: &str) -> Option<String> {
+    let mut out: Vec<u8> = Vec::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next()? {
+            'a' => out.push(0x07),
+            'b' => out.push(0x08),
+            'f' => out.push(0x0c),
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            'v' => out.push(0x0b),
+            '\\' => out.push(b'\\'),
+            '"' => out.push(b'"'),
+            'x' => out.push(u8::try_from(hex(&mut chars, 2)?).ok()?),
+            'u' => push_char(&mut out, hex(&mut chars, 4)?)?,
+            'U' => push_char(&mut out, hex(&mut chars, 8)?)?,
+            first @ '0'..='7' => {
+                let rest: String = chars.by_ref().take(2).collect();
+                if rest.len() != 2 {
+                    return None;
+                }
+                let value = u32::from_str_radix(&format!("{first}{rest}"), 8).ok()?;
+                out.push(u8::try_from(value).ok()?);
+            }
+            _ => return None,
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex(chars: &mut std::str::Chars, n: usize) -> Option<u32> {
+    let digits: String = chars.take(n).collect();
+    if digits.len() != n {
+        return None;
+    }
+    u32::from_str_radix(&digits, 16).ok()
+}
+
+fn push_char(out: &mut Vec<u8>, code: u32) -> Option<()> {
+    let mut buf = [0; 4];
+    out.extend_from_slice(char::from_u32(code)?.encode_utf8(&mut buf).as_bytes());
+    Some(())
 }
 
 /// Whether the body opens with `t.Skip`, `t.SkipNow`, or `t.Skipf`, after any
@@ -358,8 +408,28 @@ func TestMain(m *testing.M) {}
                 "TestOuter 3-10 func 3",
                 "TestOuter/a 4-7 func 4",
                 "TestOuter/a/b 6-6 func 6",
+                "TestOuter/escaped\tname 8-8 func 8",
             ]
         );
+    }
+
+    #[test]
+    fn subtest_names_decode_go_escapes() {
+        let source = r#"package p
+
+func TestEscapes(t *testing.T) {
+	t.Run("a\tb \"q\" \\ \x41\101é\U0001F600", func(t *testing.T) {})
+	t.Run(`raw\t`, func(t *testing.T) {})
+	t.Run("bad \q", func(t *testing.T) {})
+	t.Run("not utf-8 \xff", func(t *testing.T) {})
+}
+"#;
+        let names: Vec<String> = find_tests(Lang::Go, source, PythonStyle::Pytest)
+            .into_iter()
+            .skip(1)
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, vec!["a\tb \"q\" \\ AA\u{e9}\u{1F600}", "raw\\t"]);
     }
 
     #[test]

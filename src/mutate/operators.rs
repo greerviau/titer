@@ -229,9 +229,12 @@ impl Gen<'_> {
                 self.rust(node);
             }
             Lang::Go => {
-                // Import paths are not behavior, and an `iota` expression numbers a whole
-                // const block, where a mutant only renumbers or collides enum values.
-                if node.kind() == "import_declaration" || is_iota_spec(node) {
+                // Import paths are not behavior, an array length is part of a type, and an
+                // `iota` expression numbers a const block, where a mutant only renumbers.
+                if node.kind() == "import_declaration"
+                    || is_array_length(node)
+                    || is_iota_spec(node)
+                {
                     return;
                 }
                 self.go(node);
@@ -594,10 +597,8 @@ impl Gen<'_> {
             }
             "int_literal" if self.on_changed_line(node) => {
                 let raw = text(node, self.source);
-                // A leading zero makes the literal octal, and an array length is a type.
-                let octal = raw.len() > 1 && raw.starts_with('0');
-                let length = node.parent().is_some_and(|p| p.kind() == "array_type");
-                if !octal && !length {
+                // A leading zero makes the literal octal.
+                if !(raw.len() > 1 && raw.starts_with('0')) {
                     self.increment(node);
                 }
             }
@@ -676,6 +677,15 @@ fn is_rust_raise(expr: Node, source: &str) -> bool {
         }),
         _ => false,
     }
+}
+
+/// The length expression of a Go array type, such as `2 * 8` in `[2 * 8]byte`.
+fn is_array_length(node: Node) -> bool {
+    node.parent().is_some_and(|p| {
+        p.kind() == "array_type"
+            && p.child_by_field_name("length")
+                .is_some_and(|l| l.id() == node.id())
+    })
 }
 
 /// A `const` spec whose value uses `iota`.
@@ -785,10 +795,11 @@ pub fn budget_order<T>(items: Vec<T>, key: impl Fn(&T) -> (String, u32)) -> Vec<
     }
 }
 
-/// The canary: a raise or throw at the top of a module. Rust and Go run no code when a
-/// module loads, so their canary is a compile error at the end of the file instead: it
-/// fails the build only when the build compiles that file. The end of the file keeps it
-/// after any inner attributes or imports.
+/// The canary: a raise or throw at the top of a module. Rust runs no code when a module
+/// loads, and a Go marker write would need an `os` import that can clash with the file's
+/// own, so their canary is a compile error at the end of the file instead: it fails the
+/// build only when the build compiles that file. The end of the file keeps it after any
+/// inner attributes or imports.
 ///
 /// Before it raises, a Python or TypeScript canary creates the file `marker`. A test that
 /// imports the module inside `try` and falls back on failure swallows the raise, and the
@@ -1181,6 +1192,7 @@ func f(xs []int, ok bool, p *int) (int, error) {
 	total++
 	total += 4
 	var buf [8]byte
+	var grid [2 * 8][(4)]byte
 	label := "n=" + name + fmt.Sprint(total)
 	label = ("a" + name) + suffix
 	addr := &total
@@ -1217,8 +1229,8 @@ func f(xs []int, ok bool, p *int) (int, error) {
                 "26 SwapArithmetic * -> /",
                 "26 IncrementInt 2 -> 3",
                 "28 IncrementInt 4 -> 5",
-                "33 FlipBool true -> false",
-                "34 SwapArithmetic % -> *",
+                "34 FlipBool true -> false",
+                "35 SwapArithmetic % -> *",
             ]
         );
     }
