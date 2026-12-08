@@ -1,6 +1,8 @@
 //! The mutate tier: mutate changed source lines and run the selected tests against each
-//! mutant in parallel worktrees. vitest runs each worktree's mutants in one long-lived
-//! process; every other runner starts a process per mutant.
+//! mutant in parallel worktrees. Every runner starts a process per mutant by default. A
+//! vitest runner with `warm = true` runs each worktree's mutants in one long-lived vitest
+//! instead, and falls back to a process per mutant whenever that vitest cannot reproduce a
+//! fresh run.
 
 pub mod agent;
 pub mod operators;

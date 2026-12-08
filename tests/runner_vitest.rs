@@ -415,7 +415,13 @@ fn a_warm_vitest_that_hangs_times_out_and_the_next_run_gets_a_new_one() {
     let started = std::time::Instant::now();
     let hung = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), timeout);
     assert!(hung.timed_out && !hung.past_deadline, "{hung:?}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // Only a run that waited on the hang itself would take this long; killing a busy
+    // machine's vitest can take seconds past the timeout.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "took {:?}",
+        started.elapsed()
+    );
 
     repo.write("web/src/math.ts", MATH);
     let after = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), timeout);
@@ -542,8 +548,9 @@ fn waiting_for_a_warm_vitest_to_start_counts_against_the_timeout() {
     );
 
     assert!(slow.timed_out && !slow.past_deadline, "{slow:?}");
+    // Waiting out the 4 s config would take past 4 s, so 2.5 s leaves room for a busy machine.
     assert!(
-        started.elapsed() < timeout + std::time::Duration::from_millis(700),
+        started.elapsed() < timeout + std::time::Duration::from_millis(1500),
         "took {:?}",
         started.elapsed()
     );
@@ -557,15 +564,18 @@ fn a_fallback_after_the_warm_vitest_dies_gets_only_the_time_left() {
     let mut warm = Warm::default();
     run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
 
-    // The test worker waits 1.5 s, then kills the vitest that started it.
+    // The test worker waits 3 s, then kills the vitest that started it. A fallback with the
+    // 1 s left times out at about 4 s; one that got the whole 4 s again would run its own
+    // vitest and test for at least another 3 s, past 7 s. The bound sits between the two,
+    // with room for a busy machine.
     repo.write(
         "web/src/math.ts",
         &MATH.replace(
             "return a + b;",
-            "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);\n  process.kill(process.ppid, \"SIGKILL\");\n  return a + b;",
+            "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);\n  process.kill(process.ppid, \"SIGKILL\");\n  return a + b;",
         ),
     );
-    let timeout = std::time::Duration::from_secs(2);
+    let timeout = std::time::Duration::from_secs(4);
     let started = std::time::Instant::now();
     let killed = run_warm(
         &repo,
@@ -577,7 +587,7 @@ fn a_fallback_after_the_warm_vitest_dies_gets_only_the_time_left() {
 
     assert!(killed.timed_out, "{killed:?}");
     assert!(
-        started.elapsed() < timeout + std::time::Duration::from_millis(700),
+        started.elapsed() < timeout + std::time::Duration::from_millis(1500),
         "took {:?}",
         started.elapsed()
     );
