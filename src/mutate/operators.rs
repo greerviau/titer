@@ -815,16 +815,20 @@ pub fn sentinels(
 }
 
 /// The exception a Python sentinel raises, written as an expression that first writes
-/// `marker` when one is given. The marked form takes `open` and `SystemExit` from the
-/// builtins of a fresh generator's frame, passed into a lambda as `b`, so names the module
-/// binds itself, such as its own `open`, cannot stop the marker or the raise.
+/// `marker` when one is given. The marked form takes its builtins from a fresh generator's
+/// frame, as `b`, so names the module binds itself, such as its own `open`, cannot stop the
+/// marker or the raise. It writes the marker in a `__del__`, whose exception Python reports
+/// and drops, and when no marker exists afterwards it ends the process with `os._exit`, which
+/// no test can catch and no audit hook sees, so a failed write fails the run.
 fn python_exit(marker: Option<&Path>) -> String {
     match marker {
         None => "SystemExit(\"titer sentinel\")".to_string(),
-        Some(m) => format!(
-            "(lambda b: b[\"open\"]({}, \"w\").close() or b[\"SystemExit\"](\"titer sentinel\"))((_ for _ in ()).gi_frame.f_builtins)",
-            js_string(m)
-        ),
+        Some(m) => {
+            let m = js_string(m);
+            format!(
+                "(lambda b: (lambda o: (b[\"type\"](\"titer\", (), {{\"__del__\": lambda s: b[\"open\"]({m}, \"w\").close()}})() and o.path.exists({m}) or o._exit(70)) and b[\"SystemExit\"](\"titer sentinel\"))(b[\"__import__\"](\"os\")))((_ for _ in ()).gi_frame.f_builtins)"
+            )
+        }
     }
 }
 
@@ -850,13 +854,15 @@ pub fn sealed_realm(lang: Lang) -> Option<(&'static str, &'static [&'static str]
 /// The marked form runs its code through the realm's own `Function`, reached as a property
 /// of an arrow function, so `process` and `Error` resolve in the global scope and names the
 /// module binds itself, such as its own `Reflect` or `globalThis`, cannot stop the marker.
+/// When no marker exists after the write, it kills its own process, which no test can catch,
+/// so a failed write fails the run.
 fn ts_throw(marker: Option<&Path>) -> String {
     match marker {
         None => "throw new Error(\"titer sentinel\");".to_string(),
         Some(m) => {
             let body = format!(
-                "try {{ process.getBuiltinModule(\"node:fs\").writeFileSync({}, \"\"); }} catch {{}} return new Error(\"titer sentinel\");",
-                js_string(m)
+                "const fs = process.getBuiltinModule(\"node:fs\"); try {{ fs.writeFileSync({m}, \"\"); }} catch {{}} if (!fs.existsSync({m})) process.kill(process.pid, \"SIGKILL\"); return new Error(\"titer sentinel\");",
+                m = js_string(m)
             );
             format!("throw (() => {{}}).constructor({})();", js_literal(&body))
         }
@@ -1267,7 +1273,7 @@ def g():
         let marker = Path::new("/run/m");
         let py = "def f(x):\n    if x > 1:\n        return 2\n    elif x < 0:\n        return 3\n    y = (x +\n         1)\n    return y\n";
         let (out, probed) = sentinels(Lang::Python, py, &[3, 4, 7, 8], marker).unwrap();
-        let exit = "(lambda b: b[\"open\"](\"/run/m\", \"w\").close() or b[\"SystemExit\"](\"titer sentinel\"))((_ for _ in ()).gi_frame.f_builtins)";
+        let exit = "(lambda b: (lambda o: (b[\"type\"](\"titer\", (), {\"__del__\": lambda s: b[\"open\"](\"/run/m\", \"w\").close()})() and o.path.exists(\"/run/m\") or o._exit(70)) and b[\"SystemExit\"](\"titer sentinel\"))(b[\"__import__\"](\"os\")))((_ for _ in ()).gi_frame.f_builtins)";
         assert_eq!(
             out,
             format!(
@@ -1280,7 +1286,7 @@ def g():
         let (out, probed) = sentinels(Lang::TypeScript, ts, &[2, 3], marker).unwrap();
         assert_eq!(probed, vec![3]);
         // The marker code runs through the realm's own Function, so it sees only globals.
-        let throw = r#"throw (() => {}).constructor("try { process.getBuiltinModule(\"node:fs\").writeFileSync(\"/run/m\", \"\"); } catch {} return new Error(\"titer sentinel\");")();"#;
+        let throw = r#"throw (() => {}).constructor("const fs = process.getBuiltinModule(\"node:fs\"); try { fs.writeFileSync(\"/run/m\", \"\"); } catch {} if (!fs.existsSync(\"/run/m\")) process.kill(process.pid, \"SIGKILL\"); return new Error(\"titer sentinel\");")();"#;
         assert!(out.contains(&format!("  {throw}\n  return x;")), "{out}");
         assert_eq!(sentinels(Lang::TypeScript, ts, &[2], marker), None);
         // A probed statement that starts like the sentinel still gets the whole marked raise.
