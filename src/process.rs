@@ -354,8 +354,7 @@ mod sys {
 
     use anyhow::Context;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_FAILED,
-        WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Console::{
         CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
@@ -372,9 +371,9 @@ mod sys {
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetExitCodeProcess, INFINITE, OpenProcess,
-        OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
-        WaitForSingleObject,
+        CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, INFINITE, OpenProcess, OpenThread,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
+        THREAD_SUSPEND_RESUME, WaitForSingleObject,
     };
 
     use super::Exit;
@@ -563,15 +562,20 @@ mod sys {
 
     pub fn pid_alive(pid: i32) -> bool {
         // SAFETY: the handle is checked and closed right after use.
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid as u32,
+            )
+        };
         if process.is_null() {
             return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
         }
-        let mut code = 0u32;
-        // SAFETY: the handle is open and `code` outlives the call.
-        let ok = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
+        // An exit code cannot tell liveness: a process may exit with STILL_ACTIVE (259).
+        let waited = unsafe { WaitForSingleObject(process, 0) };
         unsafe { CloseHandle(process) };
-        ok && code == STILL_ACTIVE as u32
+        waited == WAIT_TIMEOUT
     }
 }
 
@@ -687,6 +691,33 @@ mod tests {
         let script = if cfg!(windows) { "$PID" } else { "echo $$" };
         let out = run(shell(script), None, dir.path()).unwrap();
         assert_dies(out.stdout.trim().parse().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_process_that_exits_with_still_active_is_not_alive() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let dir = RunDir::create().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!(
+            "[IO.File]::WriteAllText('{}', [string]$PID); Start-Sleep 2; exit 259",
+            pidfile.display()
+        );
+        let logs = dir.path().join("logs");
+        let leader = std::thread::spawn(move || run(shell(&script), None, &logs).unwrap());
+        let pid = wait_for_pid(&pidfile, &leader);
+        // SAFETY: the handle is checked and closed at the end of the test.
+        let retained = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32) };
+        assert!(!retained.is_null(), "{}", std::io::Error::last_os_error());
+        assert!(pid_alive(pid));
+        let out = leader.join().unwrap();
+        assert_eq!(out.exit_code, Some(259));
+        assert!(
+            !pid_alive(pid),
+            "process {pid} reported alive after exiting with 259"
+        );
+        unsafe { CloseHandle(retained) };
     }
 
     #[test]
