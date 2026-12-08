@@ -162,17 +162,18 @@ fn parse_coverage_py(text: &str) -> anyhow::Result<Coverage> {
 /// What, in a file matching one of the globs, shows that the repo may run a file's code
 /// where its coverage does not count it: Python's `exec`, `eval`, or `compile`, or
 /// JavaScript's `eval`, `Function`, `node:vm`, ShadowRealm, jsdom scripts, child processes,
-/// workers, or vitest browser mode. The names match as whole words anywhere but after a
-/// `.`, so a call with space before its parenthesis, or the name bound to another, counts.
-/// None when `lang` has no coverage.
+/// workers, or vitest browser mode. A name matches as a whole word, so a call with space
+/// before its parenthesis, or the name bound to another, counts. Python's names do not match
+/// after a `.`, as in `re.compile`, unless through `builtins`; JavaScript's do, as in
+/// `globalThis.eval`. None when `lang` has no coverage.
 pub fn blind_spots(lang: Lang) -> Option<(&'static str, &'static [&'static str])> {
     match lang {
         Lang::Python => Some((
-            "(^|[^.[:alnum:]_])(exec|eval|compile)([^[:alnum:]_]|$)|builtins\\.(exec|eval|compile)|runpy",
+            "(^|[^.[:alnum:]_])(exec|eval|compile)([^[:alnum:]_]|$)|builtins\\.(exec|eval|compile)|__builtins__|runpy",
             &["*.py"],
         )),
         Lang::TypeScript | Lang::Tsx => Some((
-            "(^|[^.[:alnum:]_$])eval([^[:alnum:]_$]|$)|(^|[^.[:alnum:]_$])Function[[:space:]]*\\(|node:vm|['\"]vm['\"]|ShadowRealm|runScripts|child_process|execa|worker_threads|new Worker|browser: *\\{|--browser",
+            "(^|[^[:alnum:]_$])eval([^[:alnum:]_$]|$)|(^|[^[:alnum:]_$])Function[[:space:]]*\\(|node:vm|['\"]vm['\"]|ShadowRealm|runScripts|child_process|execa|worker_threads|new Worker|browser: *\\{|--browser",
             &[
                 "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts", "*.json",
             ],
@@ -705,6 +706,7 @@ mod tests {
             "exec (src, ns)",
             "run = exec",
             "getattr(builtins, \"eval\")",
+            "__builtins__[\"exec\"](src)",
             "    value = eval(expr)",
             "code = compile(text, name, \"exec\")",
             "builtins.exec(src)",
@@ -727,6 +729,9 @@ mod tests {
             "Function(\"return 1\")()",
             "const run = eval;",
             "eval (src)",
+            "globalThis.eval(src)",
+            "window.eval(src)",
+            "globalThis.Function(\"return 1\")",
             "import { runInNewContext } from \"node:vm\";",
             "import { spawn } from \"node:child_process\";",
             "test: { browser: { enabled: true } }",
@@ -734,7 +739,6 @@ mod tests {
             assert!(matches(Lang::Tsx, line), "{line}");
         }
         for line in [
-            "obj.eval(x)",
             "evaluate(x)",
             "const fn = new FunctionCall()",
             "let cb: Function;",
