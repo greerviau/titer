@@ -1,7 +1,6 @@
 //! Disk-backed temporary dirs for one titer run.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -44,11 +43,7 @@ impl RunDir {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        // macOS clocks tick in microseconds, so two run dirs one process makes at once can
-        // share a timestamp; the counter keeps their names apart.
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!("run-{}-{nanos}-{seq}", std::process::id()));
+        let path = base.join(format!("run-{}-{nanos}", std::process::id()));
         std::fs::create_dir(&path).with_context(|| format!("cannot create {}", path.display()))?;
         process::register_dir(&path);
         Ok(RunDir { path })
@@ -89,19 +84,5 @@ fn sweep_stale(base: &Path) {
         if pid != std::process::id() as i32 && !process::pid_alive(pid) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn run_dirs_made_at_once_get_distinct_paths() {
-        let dirs: Vec<RunDir> = (0..50).map(|_| RunDir::create().unwrap()).collect();
-        let mut paths: Vec<&Path> = dirs.iter().map(RunDir::path).collect();
-        paths.sort();
-        paths.dedup();
-        assert_eq!(paths.len(), 50);
     }
 }

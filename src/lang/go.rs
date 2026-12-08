@@ -27,16 +27,13 @@ pub fn find_tests(root: Node, source: &str) -> Vec<TestDef> {
         };
         let skip = skips_at_top(body, t, source);
         out.push(test_def(Vec::new(), name, func, func, skip));
-        let mut suite = vec![name.to_string()];
-        find_subtests(
-            body,
-            t,
-            body_scope(body),
-            source,
-            &mut suite,
+        let test_t = Binding {
+            name: t,
+            suite: vec![name.to_string()],
             skip,
-            &mut out,
-        );
+            home: body_scope(body),
+        };
+        find_subtests(body, &bindings_with(&[], test_t), source, &mut out);
     }
     out
 }
@@ -93,47 +90,94 @@ fn test_def(suite: Vec<String>, name: &str, span: Node, func: Node, skip: bool) 
     }
 }
 
-/// Each `t.Run("name", func(t *testing.T) { ... })` under `node`, named by a string
-/// literal. A subtest whose name is computed, as in a table loop, has no static name.
-fn find_subtests(
-    node: Node,
-    t: &str,
-    home: usize,
-    source: &str,
-    suite: &mut Vec<String>,
+/// A `*testing.T` in scope: its name, the suite its subtests join, whether its test is
+/// skipped, and the statement list of the body that declares it.
+#[derive(Clone)]
+struct Binding<'a> {
+    name: &'a str,
+    suite: Vec<String>,
     skip: bool,
-    out: &mut Vec<TestDef>,
-) {
+    home: usize,
+}
+
+/// `outer` with `inner` added, hiding any binding of the same name. An unnamed parameter
+/// adds nothing, since no call can use it.
+fn bindings_with<'a>(outer: &[Binding<'a>], inner: Binding<'a>) -> Vec<Binding<'a>> {
+    let mut out: Vec<Binding> = outer
+        .iter()
+        .filter(|b| b.name != inner.name)
+        .cloned()
+        .collect();
+    if !inner.name.is_empty() {
+        out.push(inner);
+    }
+    out
+}
+
+/// Each `t.Run("name", func(t *testing.T) { ... })` under `node` on a visible `*testing.T`,
+/// named by a string literal. A callback still sees the enclosing tests' `t`s it does not
+/// hide. A subtest whose name is computed, as in a table loop, has no static name.
+fn find_subtests(node: Node, bindings: &[Binding], source: &str, out: &mut Vec<TestDef>) {
+    let mut live = bindings.to_vec();
     for child in children(node) {
-        // A statement that declares `t` ends the test's `t` for the rest of its block, and a
-        // header that declares one, as in `for t := range xs`, ends it for its statement.
-        if header_binds(child, t, source) {
-            continue;
-        }
-        // `t, err := ...` in the block that declares `t` assigns to it; Go allows no
-        // redeclaration there.
-        let reuses = child.kind() == "short_var_declaration" && node.id() == home;
-        if binds(child, t, source) && !reuses {
-            find_subtests(child, t, home, source, suite, skip, out);
+        if live.is_empty() {
             return;
         }
-        if let Some((name, func, inner_t)) = subtest(child, t, source) {
+        // A header that declares a name, as in `for t := range xs`, hides it for its
+        // statement; a statement that declares one hides it for the rest of its block.
+        let here: Vec<Binding> = live
+            .iter()
+            .filter(|b| !header_binds(child, b.name, source))
+            .cloned()
+            .collect();
+        // `t, err := ...` in the block that declares `t` assigns to it; Go allows no
+        // redeclaration there.
+        let hidden: Vec<&str> = here
+            .iter()
+            .filter(|b| {
+                let reuses = child.kind() == "short_var_declaration" && node.id() == b.home;
+                binds(child, b.name, source) && !reuses
+            })
+            .map(|b| b.name)
+            .collect();
+        if !hidden.is_empty() {
+            find_subtests(child, &here, source, out);
+            live.retain(|b| !hidden.contains(&b.name));
+            continue;
+        }
+        if let Some((b, (name, func, inner_t))) = here
+            .iter()
+            .find_map(|b| subtest(child, b.name, source).map(|found| (b, found)))
+        {
             let body = func.child_by_field_name("body");
-            let skip = skip || body.is_some_and(|b| skips_at_top(b, inner_t, source));
-            out.push(test_def(suite.clone(), &name, child, func, skip));
+            let skip = b.skip || body.is_some_and(|body| skips_at_top(body, inner_t, source));
+            out.push(test_def(b.suite.clone(), &name, child, func, skip));
             if let Some(body) = body {
+                let mut suite = b.suite.clone();
                 suite.push(name);
-                find_subtests(body, inner_t, body_scope(body), source, suite, skip, out);
-                suite.pop();
+                let inner = Binding {
+                    name: inner_t,
+                    suite,
+                    skip,
+                    home: body_scope(body),
+                };
+                find_subtests(body, &bindings_with(&here, inner), source, out);
             }
             continue;
         }
         // Subtests inside one with a computed name have no static full name either.
-        let unnamed_run =
-            child.kind() == "call_expression" && method_on(child, t, source) == Some("Run");
-        if !unnamed_run && !shadows(child, t, source) {
-            find_subtests(child, t, home, source, suite, skip, out);
+        let unnamed_run = child.kind() == "call_expression"
+            && here
+                .iter()
+                .any(|b| method_on(child, b.name, source) == Some("Run"));
+        if unnamed_run {
+            continue;
         }
+        let visible: Vec<Binding> = here
+            .into_iter()
+            .filter(|b| !shadows(child, b.name, source))
+            .collect();
+        find_subtests(child, &visible, source, out);
     }
 }
 
@@ -504,13 +548,14 @@ func TestMain(m *testing.M) {}
     }
 
     #[test]
-    fn subtests_match_only_their_own_t() {
-        let source = "package p\n\nfunc TestOuter(t *testing.T) {\n\tt.Run(\"a\", func(u *testing.T) {\n\t\tt.Run(\"wrong t\", func(t *testing.T) {})\n\t\tu.Run(\"b\", func(v *testing.T) {})\n\t})\n\tt.Run(\"escaped\\tname\", func(t *testing.T) {})\n\tt.Run(\"no func\", helper)\n}\n";
+    fn subtests_join_the_test_whose_t_runs_them() {
+        let source = "package p\n\nfunc TestOuter(t *testing.T) {\n\tt.Run(\"a\", func(u *testing.T) {\n\t\tt.Run(\"parent t\", func(t *testing.T) {})\n\t\tu.Run(\"b\", func(v *testing.T) {})\n\t})\n\tt.Run(\"escaped\\tname\", func(t *testing.T) {})\n\tt.Run(\"no func\", helper)\n}\n";
         assert_eq!(
             summary(&find_tests(Lang::Go, source, PythonStyle::Pytest)),
             vec![
                 "TestOuter 3-10 func 3",
                 "TestOuter/a 4-7 func 4",
+                "TestOuter/parent t 5-5 func 5",
                 "TestOuter/a/b 6-6 func 6",
                 "TestOuter/escaped\tname 8-8 func 8",
             ]
@@ -665,6 +710,40 @@ func TestOuter(t *testing.T) {
         assert_eq!(
             names,
             vec!["TestOuter", "after short var", "other case", "end"]
+        );
+    }
+
+    #[test]
+    fn callbacks_still_see_enclosing_t() {
+        let source = r#"package p
+
+func TestOuter(t *testing.T) {
+	t.Run("a", func(*testing.T) {
+		t.Run("sibling", func(*testing.T) {})
+	})
+	t.Run("b", func(u *testing.T) {
+		u.Run("child", func(t *testing.T) {
+			t.Run("grandchild", func(*testing.T) {})
+			u.Run("child sibling", func(*testing.T) {})
+		})
+	})
+}
+"#;
+        let names: Vec<String> = find_tests(Lang::Go, source, PythonStyle::Pytest)
+            .into_iter()
+            .map(|t| [t.suite, vec![t.name]].concat().join("/"))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "TestOuter",
+                "TestOuter/a",
+                "TestOuter/sibling",
+                "TestOuter/b",
+                "TestOuter/b/child",
+                "TestOuter/b/child/grandchild",
+                "TestOuter/b/child sibling",
+            ]
         );
     }
 

@@ -490,7 +490,7 @@ fn declaration<'a>(
                     .collect();
             }
         }
-        (Lang::Go, "function_declaration") => {
+        (Lang::Go, "function_declaration" | "method_declaration") => {
             kind = Kind::Function;
             name_field(&mut names);
         }
@@ -808,6 +808,25 @@ func TestHelper(t *testing.T) {
 "#;
         assert_eq!(reading(Lang::Go, source, &[4]), vec!["TestTable"]);
         assert_eq!(reading(Lang::Go, source, &[7]), vec!["TestHelper"]);
+    }
+
+    #[test]
+    fn a_changed_go_helper_method_changes_its_callers() {
+        let source = r#"package calc
+
+type helper struct{}
+
+func (h helper) value() int { return 5 }
+
+func TestHelper(t *testing.T) {
+	if (helper{}).value() != 5 {
+		t.Fatal("x")
+	}
+}
+
+func TestOther(t *testing.T) {}
+"#;
+        assert_eq!(reading(Lang::Go, source, &[5]), vec!["TestHelper"]);
     }
 
     #[test]
