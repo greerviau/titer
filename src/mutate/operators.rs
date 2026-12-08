@@ -828,6 +828,23 @@ fn python_exit(marker: Option<&Path>) -> String {
     }
 }
 
+/// What, in a file matching one of the globs, shows that the repo may run code where a
+/// sentinel writes no marker: Python's `exec` or `eval` with its own `__builtins__`, or a
+/// JavaScript `node:vm` context, ShadowRealm, jsdom script, vitest browser mode, or a Node
+/// that disallows code generation from strings. None when `lang` has no sentinel marker.
+pub fn sealed_realm(lang: Lang) -> Option<(&'static str, &'static [&'static str])> {
+    match lang {
+        Lang::Python => Some(("__builtins__|RestrictedPython", &["*.py"])),
+        Lang::TypeScript | Lang::Tsx => Some((
+            "node:vm|['\"]vm['\"]|ShadowRealm|runScripts|browser: *\\{|--browser|disallow-code-generation",
+            &[
+                "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts", "*.json",
+            ],
+        )),
+        Lang::Rust => None,
+    }
+}
+
 /// The statement a TypeScript or JavaScript sentinel throws with, which first writes
 /// `marker` when one is given. As in the canary, a runtime without Node writes no marker.
 /// The marked form runs its code through the realm's own `Function`, reached as a property

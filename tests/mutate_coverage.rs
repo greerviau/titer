@@ -489,3 +489,71 @@ fn a_javascript_sentinel_marks_its_run_in_a_module_that_shadows_its_globals() {
     assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
     assert_eq!(killed, on_line(&without, 4), "{report:#}");
 }
+
+/// A test that runs app.js's text in a fresh `node:vm` context, which has no `process`, and
+/// catches the sentinel's Error.
+fn vm_vitest_repo() -> Fixture {
+    let repo = Fixture::new();
+    let module = |body: &str| format!("export function f(x) {{\n  {body}\n}}\n");
+    repo.write(".gitignore", "node_modules\n")
+        .write(
+            "titer.toml",
+            "[[runner]]\nkind = \"vitest\"\ncommand = [\"npx\", \"--no-install\", \"vitest\", \"run\"]\n",
+        )
+        .write("package.json", "{\n  \"type\": \"module\"\n}\n")
+        .write("app.js", &module("return x;"));
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.js", &module("return x * 2;")).write(
+        "app.test.js",
+        "import { it, expect } from \"vitest\";\nimport { readFileSync } from \"node:fs\";\nimport { runInNewContext } from \"node:vm\";\nimport * as app from \"./app.js\";\n\nit(\"runs f\", () => {\n  const src = readFileSync(new URL(\"./app.js\", import.meta.url), \"utf8\");\n  const f = runInNewContext(src.replaceAll(\"export \", \"\") + \"\\nf;\");\n  try {\n    expect(f(3)).toBe(6);\n  } catch (e) {\n    if (!String(e?.message ?? e).includes(\"titer sentinel\")) throw e;\n  }\n  expect(typeof app.f).toBe(\"function\");\n});\n",
+    );
+    repo
+}
+
+#[test]
+fn code_run_in_a_vm_context_without_process_still_kills() {
+    let with_deps = |deps: PathBuf| {
+        let repo = vm_vitest_repo();
+        std::os::unix::fs::symlink(deps, repo.path().join("node_modules")).unwrap();
+        check(&repo)
+    };
+    let without = with_deps(fixture_node_modules());
+
+    let report = with_deps(fixture_node_modules_with_coverage());
+
+    let killed = on_line(&report, 2);
+    assert_eq!(killed.len(), 3, "{report:#}");
+    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
+    assert_eq!(killed, on_line(&without, 2), "{report:#}");
+}
+
+/// A test that runs app.py's text through exec with its own `__builtins__`, which has no
+/// `open`, and catches what a sentinel raises there.
+fn restricted_builtins_repo(python: &str) -> Fixture {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
+    )
+    .write("app.py", "def f(x):\n    return x\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.py", "def f(x):\n    return x * 2\n").write(
+        "test_app.py",
+        "import pathlib\n\nimport app\n\n\ndef test_f():\n    ns = {\"__builtins__\": {}}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    try:\n        assert ns[\"f\"](3) == 6\n    except (SystemExit, LookupError):\n        pass\n",
+    );
+    repo
+}
+
+#[test]
+fn code_run_through_exec_with_its_own_builtins_still_kills() {
+    let without = check(&restricted_builtins_repo(&fixture_python()));
+
+    let report = check(&restricted_builtins_repo(&fixture_python_with_coverage()));
+
+    let killed = on_line(&report, 2);
+    assert_eq!(killed.len(), 3, "{report:#}");
+    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
+    assert_eq!(killed, on_line(&without, 2), "{report:#}");
+}

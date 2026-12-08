@@ -805,7 +805,8 @@ fn coverage(
 /// executes. Coverage of the changed tests names the lines, and then one run per file, with
 /// a sentinel on each of its named lines, must stay green and leave no sentinel's marker.
 /// That run catches what coverage misses, such as source text run through `exec`. A mutant
-/// on a line that the data does not measure, or that gets no sentinel, runs as usual.
+/// on a line that the data does not measure, or that gets no sentinel, runs as usual, and so
+/// does every mutant of a language whose repo code may run source where no marker is written.
 fn unreached(
     ctx: &Context,
     workers: &[Worktree],
@@ -838,11 +839,24 @@ fn unreached(
     }
     let mut jobs = Vec::new();
     let mut probed: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+    let mut sealed: BTreeMap<&str, bool> = BTreeMap::new();
     for ((runner, file), by_line) in &lines {
         let original = &pairs[by_line.values().next().expect("a line has a mutant")[0]]
             .1
             .original;
         let Some(lang) = Lang::of(file) else { continue };
+        let Some((pattern, globs)) = operators::sealed_realm(lang) else {
+            continue;
+        };
+        // A sentinel there writes no marker, so a test that catches it would hide a kill.
+        let sealed = *sealed.entry(pattern).or_insert_with(|| {
+            let git = &ctx.session.git;
+            git.grep_any(&ctx.session.head_tree, pattern, globs)
+                .unwrap_or(true)
+        });
+        if sealed {
+            continue;
+        }
         let wanted: Vec<u32> = by_line.keys().copied().collect();
         let marker = ctx
             .session
