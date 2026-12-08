@@ -68,7 +68,9 @@ if (typeof options.typecheck?.only === "boolean") options.typecheck.enabled ??= 
 const read = new Set();
 const note = (file) => {
   try {
-    const path = file instanceof URL || String(file).startsWith("file:") ? fileURLToPath(file) : file;
+    // fs takes a path as a string, a URL, or the bytes of either.
+    const named = file instanceof Uint8Array ? Buffer.from(file).toString() : file;
+    const path = named instanceof URL || String(named).startsWith("file:") ? fileURLToPath(named) : named;
     if (typeof path !== "string") return;
     // titer never mutates installed packages, and vitest itself loads thousands of them.
     const keep = (abs) => abs.split(sep).includes("node_modules") || read.add(abs);

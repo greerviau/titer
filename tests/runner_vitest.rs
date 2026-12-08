@@ -661,6 +661,7 @@ fn a_file_the_root_config_reads_runs_in_a_fresh_process_once_edited() {
         "import { readFileSync } from \"node:fs\";\n\nconst value = Number(readFileSync(new URL(\"./settings.ts\", import.meta.url), \"utf8\").match(/\\d+/)[0]);\nexport default { define: { VALUE: value } };\n",
         "import fs from \"node:fs\";\n\nconst text = await fs.promises.readFile(\"settings.ts\", \"utf8\");\nexport default { define: { VALUE: Number(text.match(/\\d+/)[0]) } };\n",
         "const file = \"./settings\" + \".ts\";\nconst { value } = await import(new URL(file, import.meta.url).href);\nexport default { define: { VALUE: value } };\n",
+        "import { readFileSync } from \"node:fs\";\n\nconst text = readFileSync(Buffer.from(\"settings.ts\"), \"utf8\");\nexport default { define: { VALUE: Number(text.match(/\\d+/)[0]) } };\n",
     ];
     for config in configs {
         let repo = root_config_fixture(config, test);
