@@ -1,0 +1,406 @@
+//! Go: tests, subtests, and functions.
+//!
+//! `go test` runs `TestXxx(t *testing.T)` functions from `_test.go` files, which the
+//! runner's test globs pick out; this module reads whatever file it is given.
+
+use tree_sitter::Node;
+
+use super::{FunctionDef, TestDef, children, end_line_of, line_of, text};
+
+const SKIP_METHODS: &[&str] = &["Skip", "SkipNow", "Skipf"];
+
+pub fn find_tests(root: Node, source: &str) -> Vec<TestDef> {
+    let mut out = Vec::new();
+    for func in children(root) {
+        if func.kind() != "function_declaration" || func.child_by_field_name("result").is_some() {
+            continue;
+        }
+        let name = name_of(func, source);
+        if !is_test_name(name) || func.child_by_field_name("type_parameters").is_some() {
+            continue;
+        }
+        let Some(t) = testing_t_param(func, source) else {
+            continue;
+        };
+        let Some(body) = func.child_by_field_name("body") else {
+            continue;
+        };
+        let skip = skips_at_top(body, t, source);
+        out.push(test_def(Vec::new(), name, func, func, skip));
+        let mut suite = vec![name.to_string()];
+        find_subtests(body, t, source, &mut suite, skip, &mut out);
+    }
+    out
+}
+
+/// `Test`, or `Test` followed by a name that does not start with a lowercase letter.
+fn is_test_name(name: &str) -> bool {
+    name.strip_prefix("Test")
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_lowercase()))
+}
+
+/// The name of a function's only parameter when its type is `*testing.T`, under any
+/// import name for the package.
+fn testing_t_param<'a>(func: Node, source: &'a str) -> Option<&'a str> {
+    let params = func.child_by_field_name("parameters")?;
+    let [param] = children(params)
+        .into_iter()
+        .filter(|p| p.kind() != "comment")
+        .collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    let ty = param.child_by_field_name("type")?;
+    let pointee = (ty.kind() == "pointer_type")
+        .then(|| children(ty).into_iter().next())
+        .flatten()?;
+    let is_t = pointee.kind() == "qualified_type"
+        && pointee
+            .child_by_field_name("name")
+            .is_some_and(|n| text(n, source) == "T");
+    let names: Vec<Node> = {
+        let mut cursor = param.walk();
+        param.children_by_field_name("name", &mut cursor).collect()
+    };
+    match names[..] {
+        [name] if is_t => Some(text(name, source)),
+        _ => None,
+    }
+}
+
+fn test_def(suite: Vec<String>, name: &str, span: Node, func: Node, skip: bool) -> TestDef {
+    TestDef {
+        suite,
+        name: name.to_string(),
+        line: line_of(span),
+        end_line: end_line_of(span),
+        report_line: line_of(func),
+        skip,
+        parametrized: false,
+        start_byte: span.start_byte(),
+        end_byte: span.end_byte(),
+    }
+}
+
+/// Each `t.Run("name", func(t *testing.T) { ... })` under `node`, named by a string
+/// literal. A subtest whose name is computed, as in a table loop, has no static name.
+fn find_subtests(
+    node: Node,
+    t: &str,
+    source: &str,
+    suite: &mut Vec<String>,
+    skip: bool,
+    out: &mut Vec<TestDef>,
+) {
+    for child in children(node) {
+        if let Some((name, func, inner_t)) = subtest(child, t, source) {
+            let body = func.child_by_field_name("body");
+            let skip = skip || body.is_some_and(|b| skips_at_top(b, inner_t, source));
+            out.push(test_def(suite.clone(), &name, child, func, skip));
+            if let Some(body) = body {
+                suite.push(name);
+                find_subtests(body, inner_t, source, suite, skip, out);
+                suite.pop();
+            }
+            continue;
+        }
+        // Subtests inside one with a computed name have no static full name either.
+        let unnamed_run =
+            child.kind() == "call_expression" && method_on(child, t, source) == Some("Run");
+        if !unnamed_run {
+            find_subtests(child, t, source, suite, skip, out);
+        }
+    }
+}
+
+/// A `t.Run` call on the test's `t`: the subtest's name, its function literal, and the
+/// name that literal gives its own `*testing.T`.
+fn subtest<'t, 'a>(
+    call: Node<'t>,
+    t: &str,
+    source: &'a str,
+) -> Option<(String, Node<'t>, &'a str)> {
+    if call.kind() != "call_expression" || method_on(call, t, source)? != "Run" {
+        return None;
+    }
+    let args: Vec<Node> = children(call.child_by_field_name("arguments")?)
+        .into_iter()
+        .filter(|a| a.kind() != "comment")
+        .collect();
+    let [title, func] = args[..] else {
+        return None;
+    };
+    let name = string_literal(title, source)?;
+    if func.kind() != "func_literal" {
+        return None;
+    }
+    let inner_t = testing_t_param(func, source)?;
+    Some((name, func, inner_t))
+}
+
+/// The method name of a call such as `t.Run(...)` whose receiver is the identifier `t`.
+fn method_on<'a>(call: Node, t: &str, source: &'a str) -> Option<&'a str> {
+    let callee = call.child_by_field_name("function")?;
+    if callee.kind() != "selector_expression" {
+        return None;
+    }
+    let operand = callee.child_by_field_name("operand")?;
+    if operand.kind() != "identifier" || text(operand, source) != t {
+        return None;
+    }
+    Some(text(callee.child_by_field_name("field")?, source))
+}
+
+/// The value of an interpreted or raw string literal without escapes to decode.
+fn string_literal(node: Node, source: &str) -> Option<String> {
+    let raw = text(node, source);
+    match node.kind() {
+        "raw_string_literal" => Some(raw.trim_matches('`').to_string()),
+        "interpreted_string_literal" if !raw.contains('\\') => {
+            Some(raw.trim_matches('"').to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Whether the body opens with `t.Skip`, `t.SkipNow`, or `t.Skipf`, after any
+/// `t.Parallel` or `t.Helper` calls.
+fn skips_at_top(body: Node, t: &str, source: &str) -> bool {
+    let statements = children(body)
+        .into_iter()
+        .find(|c| c.kind() == "statement_list")
+        .map(children)
+        .unwrap_or_default();
+    for statement in statements {
+        if statement.kind() == "comment" {
+            continue;
+        }
+        let method = (statement.kind() == "expression_statement")
+            .then(|| children(statement).into_iter().next())
+            .flatten()
+            .filter(|c| c.kind() == "call_expression")
+            .and_then(|c| method_on(c, t, source));
+        match method {
+            Some(m) if SKIP_METHODS.contains(&m) => return true,
+            Some("Parallel" | "Helper") => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn name_of<'a>(node: Node, source: &'a str) -> &'a str {
+    node.child_by_field_name("name")
+        .map(|n| text(n, source))
+        .unwrap_or_default()
+}
+
+/// Functions, and methods qualified by their receiver's type: `Server.Start` for
+/// `func (s *Server) Start()` and for `func (s Server[T]) Start()`.
+pub fn find_functions(root: Node, source: &str, out: &mut Vec<FunctionDef>) {
+    for child in children(root) {
+        let name = match child.kind() {
+            "function_declaration" => name_of(child, source).to_string(),
+            "method_declaration" => {
+                let receiver = child
+                    .child_by_field_name("receiver")
+                    .and_then(|r| {
+                        children(r)
+                            .into_iter()
+                            .find(|p| p.kind() == "parameter_declaration")
+                    })
+                    .and_then(|p| p.child_by_field_name("type"))
+                    .map_or_else(|| "<receiver>".to_string(), |t| receiver_name(t, source));
+                format!("{receiver}.{}", name_of(child, source))
+            }
+            _ => continue,
+        };
+        out.push(FunctionDef {
+            name,
+            line: line_of(child),
+            end_line: end_line_of(child),
+            start_byte: child.start_byte(),
+            end_byte: child.end_byte(),
+        });
+    }
+}
+
+/// A receiver's type without the pointer or type arguments: `Server` for `*Server[T]`.
+fn receiver_name(ty: Node, source: &str) -> String {
+    match ty.kind() {
+        "pointer_type" | "parenthesized_type" => children(ty).into_iter().next().map_or_else(
+            || text(ty, source).to_string(),
+            |t| receiver_name(t, source),
+        ),
+        "generic_type" => ty.child_by_field_name("type").map_or_else(
+            || text(ty, source).to_string(),
+            |t| receiver_name(t, source),
+        ),
+        _ => text(ty, source).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Lang, PythonStyle, find_functions, find_tests};
+    use super::*;
+
+    const SOURCE: &str = r#"package calc
+
+import (
+	"testing"
+
+	tt "testing"
+)
+
+func TestAdd(t *testing.T) {
+	if Add(1, 2) != 3 {
+		t.Fatal("bad")
+	}
+}
+
+// Doc comment.
+func TestSubtests(t *testing.T) {
+	t.Run("positive", func(t *testing.T) {
+		t.Run(`nested name`, func(st *testing.T) {
+			st.Parallel()
+		})
+	})
+	t.Run("skipped", func(t *testing.T) {
+		t.Parallel()
+		t.Skipf("later %d", 1)
+	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { t.Run("in table", func(t *testing.T) {}) })
+	}
+	other.Run("not a subtest", func(t *testing.T) {})
+}
+
+func TestSkipped(t *tt.T) {
+	// Waiting on a fix.
+	t.Skip("flaky")
+	t.Run("inner", func(t *testing.T) {})
+}
+
+func TestLaterSkip(t *testing.T) {
+	Add(1, 2)
+	t.SkipNow()
+}
+
+func Test(t *testing.T) {}
+
+func Testlower(t *testing.T) {}
+
+func TestHelper(t *testing.T, n int) {}
+
+func TestResult(t *testing.T) error { return nil }
+
+func TestGeneric[T any](t *testing.T) {}
+
+func BenchmarkAdd(b *testing.B) {}
+
+func ExampleAdd() {}
+
+func FuzzAdd(f *testing.F) {}
+
+func TestMain(m *testing.M) {}
+"#;
+
+    fn summary(tests: &[TestDef]) -> Vec<String> {
+        tests
+            .iter()
+            .map(|t| {
+                let mut parts = t.suite.clone();
+                parts.push(t.name.clone());
+                format!(
+                    "{} {}-{} func {}{}",
+                    parts.join("/"),
+                    t.line,
+                    t.end_line,
+                    t.report_line,
+                    if t.skip { " skip" } else { "" }
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_tests_subtests_and_skips() {
+        let tests = find_tests(Lang::Go, SOURCE, PythonStyle::Pytest);
+        assert_eq!(
+            summary(&tests),
+            vec![
+                "TestAdd 9-13 func 9",
+                "TestSubtests 16-30 func 16",
+                "TestSubtests/positive 17-21 func 17",
+                "TestSubtests/positive/nested name 18-20 func 18",
+                "TestSubtests/skipped 22-25 func 22 skip",
+                "TestSkipped 32-36 func 32 skip",
+                "TestSkipped/inner 35-35 func 35 skip",
+                "TestLaterSkip 38-41 func 38",
+                "Test 43-43 func 43",
+            ]
+        );
+        let add = &tests[0];
+        assert_eq!(
+            &SOURCE[add.start_byte..add.end_byte],
+            "func TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}"
+        );
+        assert!(tests.iter().all(|t| !t.parametrized));
+    }
+
+    #[test]
+    fn subtests_match_only_their_own_t() {
+        let source = "package p\n\nfunc TestOuter(t *testing.T) {\n\tt.Run(\"a\", func(u *testing.T) {\n\t\tt.Run(\"wrong t\", func(t *testing.T) {})\n\t\tu.Run(\"b\", func(v *testing.T) {})\n\t})\n\tt.Run(\"escaped\\tname\", func(t *testing.T) {})\n\tt.Run(\"no func\", helper)\n}\n";
+        assert_eq!(
+            summary(&find_tests(Lang::Go, source, PythonStyle::Pytest)),
+            vec![
+                "TestOuter 3-10 func 3",
+                "TestOuter/a 4-7 func 4",
+                "TestOuter/a/b 6-6 func 6",
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_functions_and_methods_qualified_by_receiver_type() {
+        let source = r#"package server
+
+func New() *Server { return &Server{} }
+
+func (s *Server) Start() error {
+	handler := func() {}
+	handler()
+	return nil
+}
+
+func (s Server) Name() string { return "s" }
+
+func (c *Cache[K, V]) Get(k K) V {
+	var v V
+	return v
+}
+
+func (Cache[K, V]) Len() int { return 0 }
+
+func Map[T, U any](xs []T, f func(T) U) []U {
+	return nil
+}
+"#;
+        let names: Vec<String> = find_functions(Lang::Go, source)
+            .into_iter()
+            .map(|f| format!("{} {}-{}", f.name, f.line, f.end_line))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "New 3-3",
+                "Server.Start 5-9",
+                "Server.Name 11-11",
+                "Cache.Get 13-16",
+                "Cache.Len 18-18",
+                "Map 20-22",
+            ]
+        );
+    }
+}

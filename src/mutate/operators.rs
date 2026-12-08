@@ -228,6 +228,14 @@ impl Gen<'_> {
                 }
                 self.rust(node);
             }
+            Lang::Go => {
+                // Import paths are not behavior, and an `iota` expression numbers a whole
+                // const block, where a mutant only renumbers or collides enum values.
+                if node.kind() == "import_declaration" || is_iota_spec(node) {
+                    return;
+                }
+                self.go(node);
+            }
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -549,6 +557,99 @@ impl Gen<'_> {
         }
     }
 
+    fn go(&mut self, node: Node) {
+        match node.kind() {
+            "binary_expression" => {
+                let Some(op) = node.child_by_field_name("operator") else {
+                    return;
+                };
+                if !self.on_changed_line(op) {
+                    return;
+                }
+                let (operator, swapped) = match text(op, self.source) {
+                    "<" => (Operator::SwapComparison, "<="),
+                    "<=" => (Operator::SwapComparison, "<"),
+                    ">" => (Operator::SwapComparison, ">="),
+                    ">=" => (Operator::SwapComparison, ">"),
+                    "==" => (Operator::SwapComparison, "!="),
+                    "!=" => (Operator::SwapComparison, "=="),
+                    "&&" => (Operator::SwapBoolean, "||"),
+                    "||" => (Operator::SwapBoolean, "&&"),
+                    // String concatenation has no `-`.
+                    "+" if go_has_string_operand(node) => return,
+                    other => match swap_arithmetic(other) {
+                        Some(s) => (Operator::SwapArithmetic, s),
+                        None => return,
+                    },
+                };
+                self.push(op, operator, swapped);
+            }
+            "true" | "false" if self.on_changed_line(node) => {
+                let flipped = if node.kind() == "true" {
+                    "false"
+                } else {
+                    "true"
+                };
+                self.push(node, Operator::FlipBool, flipped);
+            }
+            "int_literal" if self.on_changed_line(node) => {
+                let raw = text(node, self.source);
+                // A leading zero makes the literal octal, and an array length is a type.
+                let octal = raw.len() > 1 && raw.starts_with('0');
+                let length = node.parent().is_some_and(|p| p.kind() == "array_type");
+                if !octal && !length {
+                    self.increment(node);
+                }
+            }
+            "unary_expression" if self.on_changed_line(node) => {
+                if let Some(op) = node.child_by_field_name("operator")
+                    && text(op, self.source) == "!"
+                    && let Some(arg) = node.child_by_field_name("operand")
+                {
+                    self.push(
+                        node,
+                        Operator::RemoveNot,
+                        text(arg, self.source).to_string(),
+                    );
+                }
+            }
+            "expression_statement" if self.on_changed_line(node) => {
+                let Some(call) = children(node)
+                    .into_iter()
+                    .next()
+                    .filter(|c| c.kind() == "call_expression")
+                else {
+                    return;
+                };
+                let Some(func) = call.child_by_field_name("function") else {
+                    return;
+                };
+                let callee = text(func, self.source);
+                if callee == "panic" {
+                    self.push(node, Operator::RemoveRaise, ";");
+                } else if !matches!(callee, "fmt.Print" | "fmt.Printf" | "fmt.Println")
+                    && !self.calls.skips(callee)
+                {
+                    self.push(node, Operator::RemoveCall, ";");
+                }
+            }
+            "return_statement" if self.on_changed_line(node) => {
+                if go_returns_new_error(node, self.source) {
+                    self.push(node, Operator::RemoveRaise, ";");
+                }
+            }
+            "if_statement" => {
+                if let Some(cond) = node.child_by_field_name("condition")
+                    && self.on_changed_line(cond)
+                {
+                    let negated = format!("!({})", text(cond, self.source));
+                    self.push(cond, Operator::NegateIf, negated);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn increment(&mut self, node: Node) {
         let raw = text(node, self.source);
         let digits = raw.replace('_', "");
@@ -575,6 +676,42 @@ fn is_rust_raise(expr: Node, source: &str) -> bool {
         }),
         _ => false,
     }
+}
+
+/// A `const` spec whose value uses `iota`.
+fn is_iota_spec(node: Node) -> bool {
+    fn uses_iota(node: Node) -> bool {
+        node.kind() == "iota" || children(node).into_iter().any(uses_iota)
+    }
+    node.kind() == "const_spec" && node.child_by_field_name("value").is_some_and(uses_iota)
+}
+
+/// A Go `+` with a string literal on either side, possibly in a chain of `+`.
+fn go_has_string_operand(node: Node) -> bool {
+    ["left", "right"]
+        .into_iter()
+        .filter_map(|side| node.child_by_field_name(side))
+        .any(go_is_string)
+}
+
+fn go_is_string(node: Node) -> bool {
+    match node.kind() {
+        "interpreted_string_literal" | "raw_string_literal" => true,
+        "binary_expression" => go_has_string_operand(node),
+        "parenthesized_expression" => children(node).into_iter().any(go_is_string),
+        _ => false,
+    }
+}
+
+/// Go's raise: `return` whose last value is a new error from `errors.New` or `fmt.Errorf`.
+fn go_returns_new_error(node: Node, source: &str) -> bool {
+    children(node)
+        .into_iter()
+        .find(|c| c.kind() == "expression_list")
+        .and_then(|list| children(list).into_iter().last())
+        .filter(|value| value.kind() == "call_expression")
+        .and_then(|value| value.child_by_field_name("function"))
+        .is_some_and(|f| matches!(text(f, source), "errors.New" | "fmt.Errorf"))
 }
 
 /// A condition with a `let` pattern, which cannot be negated.
@@ -648,10 +785,10 @@ pub fn budget_order<T>(items: Vec<T>, key: impl Fn(&T) -> (String, u32)) -> Vec<
     }
 }
 
-/// The canary: a raise or throw at the top of a module. Rust runs no code when a module
-/// loads, so its canary is a compile error at the end of the file instead: it fails the
-/// build only when the build compiles that file. The end of the file keeps it after any
-/// inner attributes.
+/// The canary: a raise or throw at the top of a module. Rust and Go run no code when a
+/// module loads, so their canary is a compile error at the end of the file instead: it
+/// fails the build only when the build compiles that file. The end of the file keeps it
+/// after any inner attributes or imports.
 ///
 /// Before it raises, a Python or TypeScript canary creates the file `marker`. A test that
 /// imports the module inside `try` and falls back on failure swallows the raise, and the
@@ -675,6 +812,7 @@ pub fn canary(lang: Lang, source: &str, marker: &Path) -> String {
             "// @ts-ignore\ntry {{ globalThis.process?.getBuiltinModule?.(\"node:fs\")?.writeFileSync({marker}, \"\"); }} catch {{}}\nthrow new Error(\"titer canary\");\n{source}"
         ),
         Lang::Rust => format!("{source}\ncompile_error!(\"titer canary\");\n"),
+        Lang::Go => format!("{source}\nvar _ int = \"titer canary\"\n"),
     }
 }
 
@@ -727,6 +865,7 @@ pub fn sentinel(lang: Lang, source: &str, line: u32) -> Option<String> {
             "switch_default",
         ],
         Lang::Rust => &["block"],
+        Lang::Go => &["statement_list"],
     };
     loop {
         let parent = node.parent()?;
@@ -749,6 +888,8 @@ pub fn sentinel(lang: Lang, source: &str, line: u32) -> Option<String> {
         // A panic can be caught or expected by `#[should_panic]`, and an abort cannot. The
         // `if true` keeps the code after it reachable, so no unreachable-code lint fires.
         Lang::Rust => "if true { std::process::abort(); }",
+        // Go has no abort without an import; `if true` keeps the code after it reachable.
+        Lang::Go => "if true { panic(\"titer sentinel\") }",
     };
     let out = format!("{}{raise}\n{indent}{}", &source[..start], &source[start..]);
     let had_errors = tree.root_node().has_error();
@@ -784,6 +925,13 @@ fn else_if_sentinel(
             Lang::Rust => {
                 node.kind() == "if_expression"
                     && node.parent().is_some_and(|p| p.kind() == "else_clause")
+            }
+            Lang::Go => {
+                node.kind() == "if_statement"
+                    && node.parent().is_some_and(|p| {
+                        p.child_by_field_name("alternative")
+                            .is_some_and(|a| a.id() == node.id())
+                    })
             }
         };
         if clause
@@ -834,6 +982,8 @@ fn else_if_sentinel(
         ),
         // An if expression needs no parentheses, so no unused_parens lint fires.
         Lang::Rust => format!("if true {{ std::process::abort() }} else {{ {cond} }}"),
+        // `||` calls the panicking literal first and otherwise keeps the condition.
+        Lang::Go => format!("(func() bool {{ panic(\"titer sentinel\") }}()) || ({cond})"),
     };
     let out = format!(
         "{}{probe}{}",
@@ -997,6 +1147,102 @@ def g():
                 "15 SwapArithmetic * -> /",
                 "15 IncrementInt 2 -> 3",
             ]
+        );
+    }
+
+    #[test]
+    fn go_operators_skip_strings_pointers_increments_imports_and_iota() {
+        let source = r#"package calc
+
+import "fmt"
+
+const (
+	KB = 1 << (10 * (iota + 1))
+	MB
+)
+
+const Limit = 3
+
+type Item struct {
+	Name string `json:"name,omitempty"`
+}
+
+func f(xs []int, ok bool, p *int) (int, error) {
+	if !ok && len(xs) <= 3 {
+		return 0, errors.New("short")
+	}
+	if err := check(xs); err != nil {
+		panic(err)
+	}
+	fmt.Println("checked")
+	log.Printf("x")
+	save(xs)
+	total := xs[0] + 1 - *p*2
+	total++
+	total += 4
+	var buf [8]byte
+	label := "n=" + name + fmt.Sprint(total)
+	label = ("a" + name) + suffix
+	addr := &total
+	flag := true
+	return total % 017, nil
+}
+"#;
+        let cands = generate(
+            Lang::Go,
+            source,
+            &lines(1..=36),
+            &CallFilter::default(),
+            &[],
+        );
+        assert_eq!(
+            summary(&cands),
+            vec![
+                "10 IncrementInt 3 -> 4",
+                "17 RemoveNot !ok -> ok",
+                "17 NegateIf !ok && len(xs) <= 3 -> !(!ok && len(xs) <= 3)",
+                "17 SwapBoolean && -> ||",
+                "17 SwapComparison <= -> <",
+                "17 IncrementInt 3 -> 4",
+                "18 RemoveRaise return 0, errors.New(\"short\") -> ;",
+                "18 IncrementInt 0 -> 1",
+                "20 NegateIf err != nil -> !(err != nil)",
+                "20 SwapComparison != -> ==",
+                "21 RemoveRaise panic(err) -> ;",
+                "25 RemoveCall save(xs) -> ;",
+                "26 IncrementInt 0 -> 1",
+                "26 SwapArithmetic + -> -",
+                "26 IncrementInt 1 -> 2",
+                "26 SwapArithmetic - -> +",
+                "26 SwapArithmetic * -> /",
+                "26 IncrementInt 2 -> 3",
+                "28 IncrementInt 4 -> 5",
+                "33 FlipBool true -> false",
+                "34 SwapArithmetic % -> *",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_canary_and_sentinels() {
+        assert_eq!(
+            canary(Lang::Go, "package p\n", Path::new("/m")),
+            "package p\n\nvar _ int = \"titer canary\"\n"
+        );
+        let source = "package p\n\nfunc f(x int) int {\n\tswitch x {\n\tcase 0:\n\t\tsave(x)\n\t}\n\tif x > 1 {\n\t\treturn 2\n\t} else if x < 0 {\n\t\treturn 0\n\t}\n\treturn x\n}\n";
+        assert_eq!(
+            sentinel(Lang::Go, source, 6).unwrap(),
+            "package p\n\nfunc f(x int) int {\n\tswitch x {\n\tcase 0:\n\t\tif true { panic(\"titer sentinel\") }\n\t\tsave(x)\n\t}\n\tif x > 1 {\n\t\treturn 2\n\t} else if x < 0 {\n\t\treturn 0\n\t}\n\treturn x\n}\n"
+        );
+        assert!(
+            sentinel(Lang::Go, source, 10).unwrap().contains(
+                "\t} else if (func() bool { panic(\"titer sentinel\") }()) || (x < 0) {\n"
+            )
+        );
+        assert!(
+            sentinel(Lang::Go, source, 8)
+                .unwrap()
+                .contains("\tif true { panic(\"titer sentinel\") }\n\tif x > 1 {")
         );
     }
 

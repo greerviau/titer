@@ -53,7 +53,7 @@ pub fn missing_imports(
         Lang::Python => python(runner, file, tree.root_node(), source, trees),
         Lang::TypeScript | Lang::Tsx => typescript(file, tree.root_node(), source, trees),
         // The compiler reports a name that only head has; prove reads its errors instead.
-        Lang::Rust => Vec::new(),
+        Lang::Rust | Lang::Go => Vec::new(),
     }
 }
 
@@ -1571,7 +1571,7 @@ pub fn file_imports(
                 }
             }
         }
-        Lang::Rust => {}
+        Lang::Rust | Lang::Go => {}
     }
     if lang.is_python() {
         // Importing `pkg.mod` runs every `__init__.py` above it first.
