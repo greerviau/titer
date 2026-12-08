@@ -56,6 +56,11 @@ impl Context {
     }
 }
 
+/// Runs a check from `cwd`. A check that cannot run gives a report whose gate is error.
+pub fn report(cwd: &Path, options: &CheckOptions) -> Report {
+    run(cwd, options).unwrap_or_else(|e| Report::error(format!("{e:#}")))
+}
+
 /// Runs a check from `cwd`, which must be inside a git checkout that has opted in. With
 /// `options.runners`, it returns the partial report for those runners, which `merge`
 /// combines with the others; otherwise the full report with its gate.

@@ -17,6 +17,8 @@ Run the version the repo pins:
 
 titer compares the working tree, including untracked files, with the merge-base of `--base` (default: the remote default branch). It never modifies the checkout.
 
+If your harness has titer as an MCP server (`titer mcp`, started from the repo root), you can call its `check` tool instead. Its arguments are the `check` options, named with underscores and no leading dashes, such as `{"only": ["scan", "prove"], "budget": "60s"}`, and its result is the same JSON report, whose `gate.exit_code` takes the place of the exit code below.
+
 `--budget 60s` limits mutation only, as a hard deadline 60 s from the start of each runner's pass: titer stops every canary, mutant, and survivor follow-up run at the deadline, and reports the mutants they leave unfinished as `not_run`. The head and base test runs keep their own timeouts, so a slow test suite stays slow, and a long build can leave every mutant `not_run`. To skip mutation, pass `--only scan,prove`.
 
 ## Exit codes
