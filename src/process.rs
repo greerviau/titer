@@ -91,7 +91,6 @@ impl RunOutput {
     }
 }
 
-/// How a waited-for process ended.
 struct Exit {
     exit_code: Option<i32>,
     signal: Option<i32>,
@@ -99,7 +98,6 @@ struct Exit {
     max_rss_bytes: u64,
 }
 
-/// Starts `cmd` in a new group and records the group, unless titer is shutting down.
 fn spawn_tracked(cmd: &mut Command) -> std::io::Result<(std::process::Child, Group)> {
     let mut state = state();
     if state.shutting_down {
@@ -374,8 +372,8 @@ mod sys {
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, GetExitCodeProcess, INFINITE, OpenProcess, OpenThread,
-        PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
+        CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetExitCodeProcess, INFINITE, OpenProcess,
+        OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
         WaitForSingleObject,
     };
 
@@ -414,10 +412,14 @@ mod sys {
     }
 
     /// Starts the child suspended and resumes it only once it is in its job, so nothing
-    /// it starts can escape the job.
+    /// it starts can escape the job. Its own console process group keeps console Ctrl-C
+    /// away from it, as a process group does on Unix; titer kills the job instead.
     pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Group)> {
         let job = create_job()?;
-        let mut child = match cmd.creation_flags(CREATE_SUSPENDED).spawn() {
+        let mut child = match cmd
+            .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+        {
             Ok(child) => child,
             Err(e) => {
                 release(job);
@@ -576,6 +578,7 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmp::RunDir;
 
     /// A shell command: `sh` on Unix, PowerShell on Windows.
     #[cfg(unix)]
@@ -592,7 +595,6 @@ mod tests {
         cmd
     }
 
-    /// The line ending of `shell` output.
     #[cfg(unix)]
     const EOL: &str = "\n";
     #[cfg(windows)]
@@ -644,7 +646,7 @@ mod tests {
 
     #[test]
     fn captures_output_and_exit_code() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = RunDir::create().unwrap();
         let script = if cfg!(windows) {
             "Write-Output hi; [Console]::Error.WriteLine('err'); exit 3"
         } else {
@@ -661,7 +663,7 @@ mod tests {
 
     #[test]
     fn timeout_kills_the_whole_group() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = RunDir::create().unwrap();
         let pidfile = dir.path().join("pids");
         let out = run(sleeper(&pidfile, true), Some(STARTUP), dir.path()).unwrap();
         assert!(out.timed_out);
@@ -671,7 +673,7 @@ mod tests {
 
     #[test]
     fn leftover_children_die_when_the_leader_exits() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = RunDir::create().unwrap();
         let pidfile = dir.path().join("pids");
         let out = run(sleeper(&pidfile, false), None, dir.path()).unwrap();
         assert!(out.success());
@@ -681,15 +683,15 @@ mod tests {
     #[test]
     fn pid_alive_tracks_a_process() {
         assert!(pid_alive(std::process::id() as i32));
-        let mut child = shell("exit 0").spawn().unwrap();
-        let pid = child.id() as i32;
-        child.wait().unwrap();
-        assert_dies(pid);
+        let dir = RunDir::create().unwrap();
+        let script = if cfg!(windows) { "$PID" } else { "echo $$" };
+        let out = run(shell(script), None, dir.path()).unwrap();
+        assert_dies(out.stdout.trim().parse().unwrap());
     }
 
     #[test]
     fn output_returns_once_the_leader_exits_and_kills_its_descendants() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = RunDir::create().unwrap();
         let pidfile = dir.path().join("pids");
         let started = Instant::now();
         // The sleeper inherits the stdout and stderr pipes, so it would hold them open.
@@ -713,82 +715,71 @@ mod tests {
         std::fs::create_dir_all(&registered).unwrap();
         install_signal_handlers().unwrap();
         register_dir(&registered);
+        std::fs::write(root.join("helper"), std::process::id().to_string()).unwrap();
         let _ = run(sleeper(&root.join("pids"), true), None, &registered);
         unreachable!("the interrupt handler exits the process");
     }
 
     #[cfg(unix)]
-    fn interrupt(helper: &std::process::Child) {
+    fn interrupt(helper: i32) {
         // SAFETY: kill has no memory-safety preconditions.
-        unsafe { libc::kill(helper.id() as i32, libc::SIGINT) };
+        unsafe { libc::kill(helper, libc::SIGINT) };
     }
 
-    #[cfg(unix)]
-    fn helper_command() -> Command {
-        Command::new(std::env::current_exe().unwrap())
-    }
-
+    /// `run` starts the helper in its own console process group, so only it receives the
+    /// event, and its sleeper, in a group of its own, can die only through its job.
     #[cfg(windows)]
-    fn interrupt(helper: &std::process::Child) {
+    fn interrupt(helper: i32) {
         use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
-        // SAFETY: the helper leads its own console process group, so only it and its
-        // descendants receive the event.
-        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, helper.id()) };
+        // SAFETY: GenerateConsoleCtrlEvent takes only integers.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, helper as u32) };
         assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
     }
 
-    #[cfg(windows)]
-    fn helper_command() -> Command {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
-        cmd
+    fn wait_for_pid(pidfile: &Path, helper: &std::thread::JoinHandle<RunOutput>) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline && !helper.is_finished(),
+                "the helper never wrote {}",
+                pidfile.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
     fn an_interrupt_kills_groups_removes_dirs_and_exits() {
-        let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("pids");
-        let mut helper = helper_command()
-            .args([
-                "process::tests::signal_helper",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(HELPER_DIR, dir.path())
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let sleeper = loop {
-            if let Some(pid) = std::fs::read_to_string(&pidfile)
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok())
-            {
-                break pid;
-            }
-            if Instant::now() >= deadline || helper.try_wait().unwrap().is_some() {
-                let _ = helper.kill();
-                panic!("the helper never started its sleeper");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert!(dir.path().join("registered").exists());
-        interrupt(&helper);
-        let status = loop {
-            if let Some(status) = helper.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = helper.kill();
-                panic!("the helper did not exit after the interrupt");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert_eq!(status.code(), Some(130));
-        assert!(!dir.path().join("registered").exists());
+        let dir = RunDir::create().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "process::tests::signal_helper",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(HELPER_DIR, &root);
+        let logs = root.join("logs");
+        let helper =
+            std::thread::spawn(move || run(cmd, Some(Duration::from_secs(120)), &logs).unwrap());
+        let sleeper = wait_for_pid(&root.join("pids"), &helper);
+        let helper_pid = wait_for_pid(&root.join("helper"), &helper);
+        assert!(root.join("registered").exists());
+        interrupt(helper_pid);
+        let out = helper.join().unwrap();
+        assert!(
+            !out.timed_out,
+            "the helper did not exit after the interrupt"
+        );
+        assert_eq!(out.exit_code, Some(130), "{}{}", out.stdout, out.stderr);
+        assert!(!root.join("registered").exists());
         assert_dies(sleeper);
     }
 }
