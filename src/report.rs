@@ -86,7 +86,7 @@ pub struct Partial {
     pub stopped: Option<Stop>,
     /// How many of `warnings` came before the head run; a check that stops keeps only these.
     pub warnings_before_head: usize,
-    /// Modules whose canary ran.
+    /// Modules checked for loading, by a canary that ran or by coverage showing their code ran.
     pub canaries: usize,
     /// Modules whose canary survived: the selected tests never load them.
     pub unloaded: Vec<String>,
@@ -276,7 +276,7 @@ pub enum MutantOutcome {
     Killed,
     /// The selected tests passed and the line runs under them.
     Survived,
-    /// A survivor whose line no green selected test runs (the sentinel survived).
+    /// A mutant whose line no green selected test runs (a sentinel on the line survived).
     NotExecuted,
     /// A survivor that other tests in the changed test files kill.
     CaughtByOther,

@@ -262,7 +262,7 @@
         },
         {
           "const": "not_executed",
-          "description": "A survivor whose line no green selected test runs (the sentinel survived).",
+          "description": "A mutant whose line no green selected test runs (a sentinel on the line survived).",
           "type": "string"
         },
         {
@@ -319,7 +319,7 @@
       "description": "What a partial report covers, and what the merge needs to decide the gate.",
       "properties": {
         "canaries": {
-          "description": "Modules whose canary ran.",
+          "description": "Modules checked for loading, by a canary that ran or by coverage showing their code ran.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
