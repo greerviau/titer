@@ -72,6 +72,38 @@ A partial report's gate only reports errors, such as a changed test that fails o
 
 It takes the output options of `check`: `--json`, `--markdown`, `--link-base`, `--commit`, and `--annotations`.
 
+## titer mcp
+
+```sh
+titer mcp
+```
+
+`mcp` serves titer to MCP clients, such as agent harnesses, over stdio. It serves one tool, `check`, which runs `titer check` in the directory that `titer mcp` started in. Configure the client to start `titer mcp` from the repo root, with the same pinned titer the repo uses, for example:
+
+```json
+{"mcpServers": {"titer": {"command": "npx", "args": ["titer", "mcp"]}}}
+```
+
+The tool's arguments are the `check` options, with the same meanings. Each one is optional.
+
+| Argument | Type | Option |
+|---|---|---|
+| `base` | string | `--base` |
+| `only` | array of `scan`, `prove`, `mutate`, `crap` | `--only` |
+| `runner` | array of runner names | `--runner`, once per name |
+| `budget` | string, such as `"120s"` | `--budget` |
+| `workers` | integer | `--workers` |
+| `mutants` | path | `--mutants` |
+| `coverage` | path | `--coverage` |
+| `markdown` | path | `--markdown` |
+| `link_base` | string | `--link-base` |
+| `commit` | string | `--commit` |
+| `annotations` | path | `--annotations` |
+
+A relative path is relative to the directory that `titer mcp` started in. The result is always the [JSON report](#json-report): in `structuredContent`, and as text in `content`. The tool's `outputSchema` is the report schema. A failing gate is a normal result. When the check could not run, the result still holds the report, with `gate.exit_code` 2, and `isError` is true. Invalid arguments give a result with `isError` true and a message instead of a report.
+
+titer writes only MCP messages to stdout, and logs to stderr. The server exits when stdin closes.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -94,7 +126,7 @@ It takes the output options of `check`: `--json`, `--markdown`, `--link-base`, `
 
 ## JSON report
 
-`titer check --json` prints a report that follows [`schema/report.schema.json`](../schema/report.schema.json). Its main fields are:
+`titer check --json` prints a report, and the `check` tool of `titer mcp` returns one, that follows [`schema/report.schema.json`](../schema/report.schema.json). Its main fields are:
 
 | Field | Contents |
 |---|---|

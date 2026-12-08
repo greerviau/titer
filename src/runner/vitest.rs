@@ -29,10 +29,37 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
     run_since(runner, req, Instant::now())
 }
 
+/// Runs the selection with the repo's coverage provider measuring the `include` files,
+/// relative to the runner's cwd, which writes istanbul JSON to `coverage-final.json` in
+/// `reports`. It always runs in its own processes, since the warm vitest runs without
+/// coverage.
+pub fn run_with_coverage(
+    runner: &Runner,
+    req: &RunRequest,
+    reports: &std::path::Path,
+    include: &[String],
+) -> anyhow::Result<TestRun> {
+    let mut coverage = vec![
+        "--coverage.enabled=true".to_string(),
+        "--coverage.reporter=json".to_string(),
+        format!("--coverage.reportsDirectory={}", reports.display()),
+    ];
+    coverage.extend(include.iter().map(|f| format!("--coverage.include={f}")));
+    run_with(runner, req, Instant::now(), |report, selectors, spent| {
+        exec_process(runner, req, report, selectors, spent, &coverage)
+    })
+}
+
+/// The coverage flags of a run that does not measure coverage.
+fn no_coverage() -> Vec<String> {
+    vec!["--coverage.enabled=false".to_string()]
+}
+
 /// Runs the request in its own processes, with the time since `started` already spent.
 fn run_since(runner: &Runner, req: &RunRequest, started: Instant) -> anyhow::Result<TestRun> {
+    let coverage = no_coverage();
     run_with(runner, req, started, |report, selectors, spent| {
-        exec_process(runner, req, report, selectors, spent)
+        exec_process(runner, req, report, selectors, spent, &coverage)
     })
 }
 
@@ -43,6 +70,7 @@ fn exec_process(
     report: &Path,
     selectors: &[String],
     spent: Duration,
+    coverage: &[String],
 ) -> anyhow::Result<RunOutput> {
     // A fallback after waiting on a warm vitest can find its own timeout already spent.
     if req.timeout.is_some_and(|t| spent >= t) {
@@ -52,22 +80,27 @@ fn exec_process(
         };
         return Ok(timed_out(limit, Instant::now()));
     }
-    let mut args = run_flags(runner, req.worktree, req.fail_fast);
+    let mut args = run_flags(runner, req.worktree, req.fail_fast, coverage);
     args.push(format!("--outputFile={}", report.display()));
     args.extend(selectors.iter().cloned());
     let cmd = runner.command(req.worktree, &args);
     runner.exec(cmd, req, spent)
 }
 
-/// The flags of every run: the JSON report with test locations, no coverage, and no failure
-/// for a selection without tests.
-fn run_flags(runner: &Runner, worktree: &Path, fail_fast: bool) -> Vec<String> {
+/// The flags of every run: the JSON report with test locations, the run's coverage flags,
+/// and no failure for a selection without tests.
+fn run_flags(
+    runner: &Runner,
+    worktree: &Path,
+    fail_fast: bool,
+    coverage: &[String],
+) -> Vec<String> {
     let mut args = vec![
         "--reporter=json".to_string(),
         "--includeTaskLocation".to_string(),
-        "--coverage.enabled=false".to_string(),
         "--passWithNoTests".to_string(),
     ];
+    args.extend(coverage.iter().cloned());
     if fail_fast {
         args.push("--bail=1".to_string());
     }
@@ -249,7 +282,7 @@ pub fn run_warm(
             return Ok(timed_out(limit, Instant::now()));
         }
         let Some(server) = warm.server.as_mut() else {
-            return exec_process(runner, req, report, selectors, spent);
+            return exec_process(runner, req, report, selectors, spent, &no_coverage());
         };
         match server.run(report, selectors, &warm.edited, limit) {
             Some(out) => {
@@ -260,7 +293,14 @@ pub fn run_warm(
             }
             None => {
                 warm.server = None;
-                exec_process(runner, req, report, selectors, started.elapsed())
+                exec_process(
+                    runner,
+                    req,
+                    report,
+                    selectors,
+                    started.elapsed(),
+                    &no_coverage(),
+                )
             }
         }
     })
@@ -311,12 +351,12 @@ impl Server {
         let script = scratch.join("titer-vitest-server.mjs");
         std::fs::write(&script, SERVER_SCRIPT).ok()?;
         let tag = format!("@titer-{}-{}@", std::process::id(), unique());
-        let mut cmd = runner.program(worktree, Path::new("node"));
+        let mut cmd = runner.program(worktree, &["node".to_string()]);
         cmd.arg(&script)
             .arg(&tag)
             .arg(&package)
             .args(argv)
-            .args(run_flags(runner, worktree, true));
+            .args(run_flags(runner, worktree, true, &no_coverage()));
         let process = process::Server::start(cmd, scratch).ok()?;
         Some(Server {
             process,

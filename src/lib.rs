@@ -3,6 +3,7 @@
 pub mod check;
 pub mod cli;
 pub mod config;
+pub mod coverage;
 pub mod crap;
 pub mod deadline;
 pub mod detect;
@@ -13,6 +14,7 @@ pub mod git;
 pub mod imports;
 pub mod init;
 pub mod lang;
+pub mod mcp;
 pub mod merge;
 pub mod mutate;
 pub mod process;

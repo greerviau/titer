@@ -756,6 +756,36 @@ pub fn sentinel(lang: Lang, source: &str, line: u32) -> Option<String> {
     (had_errors || parses).then_some(out)
 }
 
+/// The one contiguous edit that turns `before` into `after`: the byte range it replaces in
+/// `before` and its replacement.
+pub fn edit<'a>(before: &str, after: &'a str) -> (std::ops::Range<usize>, &'a str) {
+    let max = before.len().min(after.len());
+    let mut prefix = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !before.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let mut suffix = before
+        .bytes()
+        .rev()
+        .zip(after.bytes().rev())
+        .take(max - prefix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !before.is_char_boundary(before.len() - suffix)
+        || !after.is_char_boundary(after.len() - suffix)
+    {
+        suffix -= 1;
+    }
+    (
+        prefix..before.len() - suffix,
+        &after[prefix..after.len() - suffix],
+    )
+}
+
 /// A sentinel inside the condition of an `elif` or `else if` that `row` is part of. No
 /// statement can go between the branches, and a sentinel before the whole `if` also runs for
 /// tests that take an earlier branch and never evaluate this condition. The probe raises
@@ -1226,5 +1256,13 @@ def g():
             excluded: vec!["this.store['put']".into()],
         };
         assert!(bracketed.skips("this.store['put']"));
+    }
+
+    #[test]
+    fn edits_are_the_changed_span() {
+        assert_eq!(edit("a > b", "a >= b"), (3..3, "="));
+        assert_eq!(edit("x = 1\n", "x = 2\n"), (4..5, "2"));
+        assert_eq!(edit("\u{e9}a", "\u{e8}a"), (0..2, "\u{e8}"));
+        assert_eq!(edit("aa", "aaa"), (2..2, "a"));
     }
 }
