@@ -59,6 +59,7 @@ Add one `[[runner]]` table per test project. A monorepo lists several.
 | `cwd` | `.` | The repo-relative directory the command runs in. Globs and paths in this table are relative to it. |
 | `command` | required | The repo's own command prefix. titer appends the runner's selection arguments. |
 | `start_dir` | none | unittest only: the top-level dir that dotted ids are relative to. |
+| `warm` | `false` | vitest only: run mutants in one long-lived vitest per worker instead of a fresh `vitest run` per mutant, which cuts each mutant's startup cost. See below before you turn it on. |
 | `test_globs` | per kind | Files that contain tests. |
 | `support_globs` | per kind | Other test-only files, such as fixtures and helpers. titer copies them onto base with the tests and never mutates them. Setting the key replaces the defaults. `init` writes the defaults plus the test helpers they miss, such as vitest `setupFiles`. |
 | `deps` | per kind | Ignored dependency dirs that titer links from the checkout into each worktree. |
@@ -72,6 +73,8 @@ Defaults per kind:
 | unittest | `**/test*.py` | `**/conftest.py`, `tests/**`, `test/**` | `.venv`, `venv` |
 | vitest | `**/*.{test,spec}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}` | `**/__tests__/**`, `**/__mocks__/**`, `**/__snapshots__/**`, `**/__fixtures__/**`, `**/test-utils/**`, `**/test-setup.*`, `**/setupTests.*`, `**/vitest.setup.*`, `test/**`, `tests/**` | `node_modules` |
 | cargo | `**/tests/**/*.rs` | `**/tests/**`, `**/testdata/**`, `**/snapshots/**` | none |
+
+`warm = true` reuses one vitest per worker, so vitest loads the config only once. titer runs a mutant in a fresh process when it sees that the config imports or reads the mutated file, but it cannot see every way a config can read files, such as `statSync`, `readdir`, or a value computed lazily during a run. If your vitest config reads repo files itself to compute values, leave `warm` off: warm mode can give such a mutant a stale result. titer also starts a fresh process per mutant, whatever `warm` says, when the command or config is one the long-lived vitest cannot reproduce, such as `npm test`, custom Vite plugins, `globalSetup`, or `isolate: false`. [How it works](how-it-works.md) lists every case.
 
 Python commands should not sync the environment. Use `uv run --no-sync`, because worktrees share the checkout's `.venv`.
 

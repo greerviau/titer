@@ -102,6 +102,8 @@ struct RawRunner {
     env: BTreeMap<String, String>,
     deps: Option<Vec<String>>,
     start_dir: Option<String>,
+    #[serde(default)]
+    warm: bool,
 }
 
 fn dot() -> String {
@@ -129,6 +131,10 @@ pub struct RunnerConfig {
     pub deps: Vec<String>,
     /// unittest only: the top-level dir that dotted ids are relative to.
     pub start_dir: String,
+    /// vitest only: run mutants in one long-lived vitest per worker. A fresh process per
+    /// mutant is the default, since the long-lived one cannot see every file that a config
+    /// reads when it loads.
+    pub warm: bool,
 }
 
 impl TryFrom<RawRunner> for RunnerConfig {
@@ -151,6 +157,9 @@ impl TryFrom<RawRunner> for RunnerConfig {
         if raw.kind == RunnerKind::Cargo {
             check_cargo_command(&raw.command)?;
         }
+        if raw.warm && raw.kind != RunnerKind::Vitest {
+            return Err("warm applies only to vitest runners".to_string());
+        }
         let cwd = normalize_rel(&raw.cwd)?;
         Ok(RunnerConfig {
             name: raw.name.unwrap_or_else(|| raw.kind.name().to_string()),
@@ -166,6 +175,7 @@ impl TryFrom<RawRunner> for RunnerConfig {
             env: raw.env,
             deps: raw.deps.unwrap_or_else(|| raw.kind.default_deps()),
             start_dir: normalize_rel(raw.start_dir.as_deref().unwrap_or("."))?,
+            warm: raw.warm,
         })
     }
 }
@@ -488,6 +498,10 @@ mod tests {
             (
                 "[[runner]]\nkind = \"pytest\"\ncommand = [\"x\"]\nstart_dir = \"t\"",
                 "only to unittest",
+            ),
+            (
+                "[[runner]]\nkind = \"pytest\"\ncommand = [\"x\"]\nwarm = true",
+                "only to vitest",
             ),
             (
                 "[[runner]]\nkind = \"unittest\"\ncommand = [\"python\", \"-m\", \"unittest\", \"discover\"]",

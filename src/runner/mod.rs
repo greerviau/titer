@@ -207,6 +207,19 @@ pub struct RunRequest<'a> {
     pub scratch: &'a Path,
 }
 
+/// One worktree's long-lived test process for a runner that can rerun in place, so that
+/// each run after the first skips the runner's startup. Only vitest has one; every other
+/// runner starts a process per run.
+#[derive(Default)]
+pub struct Warm {
+    server: Option<vitest::Server>,
+    /// The runner cannot run in place in this worktree, so each run starts its own process.
+    cold: bool,
+    /// Absolute paths of every file written since the first run. The server reloads them
+    /// before each run, since a file restored after a run differs from what it last loaded.
+    edited: Vec<PathBuf>,
+}
+
 /// A runner from `titer.toml` with its adapter.
 #[derive(Debug, Clone)]
 pub struct Runner {
@@ -240,6 +253,29 @@ impl Runner {
             RunnerKind::Unittest => unittest::run(self, req),
             RunnerKind::Vitest => vitest::run(self, req),
             RunnerKind::Cargo => cargo::run(self, req),
+        }
+    }
+
+    /// Runs the selection like [`Runner::run`], in `warm`'s long-lived process when the
+    /// runner has one, after `edited`, a repo-relative path, was written in the worktree.
+    pub fn run_warm(
+        &self,
+        warm: &mut Warm,
+        req: &RunRequest,
+        edited: &str,
+    ) -> anyhow::Result<TestRun> {
+        match self.config.kind {
+            RunnerKind::Vitest if self.config.warm && req.fail_fast && !warm.cold => {
+                vitest::run_warm(self, warm, req, edited)
+            }
+            _ => self.run(req),
+        }
+    }
+
+    /// Starts `warm`'s long-lived process, when the runner has one, without waiting for it.
+    pub fn prestart(&self, warm: &mut Warm, worktree: &Path, scratch: &Path) {
+        if self.config.kind == RunnerKind::Vitest && self.config.warm {
+            vitest::prestart(self, warm, worktree, scratch);
         }
     }
 
