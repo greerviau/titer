@@ -7,8 +7,8 @@
 //! vitest: the head run adds the repo's coverage provider. Cargo has none.
 //!
 //! Coverage misses code that runs under another file name, such as source text passed to
-//! `exec` or `eval`, and code in a process the tool does not start in, so the mutate tier
-//! confirms each line with a sentinel before it trusts the data.
+//! `exec` or `eval`, and code in a process the tool does not start in. The mutate tier skips
+//! a mutant only when the repo's files show no sign of those, per [`blind_spots`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::config::RunnerKind;
 use crate::deadline::Deadline;
+use crate::lang::Lang;
 use crate::runner::{CaseResult, RunRequest, Runner, Selection, TestRun};
 use crate::xml;
 
@@ -156,6 +157,26 @@ fn parse_coverage_py(text: &str) -> anyhow::Result<Coverage> {
         coverage.files.insert(path.clone(), lines);
     }
     Ok(coverage)
+}
+
+/// What, in a file matching one of the globs, shows that the repo may run a file's code
+/// where its coverage does not count it: Python's `exec`, `eval`, or `compile`, or
+/// JavaScript's `eval`, `new Function`, `node:vm`, ShadowRealm, jsdom scripts, child
+/// processes, workers, or vitest browser mode. None when `lang` has no coverage.
+pub fn blind_spots(lang: Lang) -> Option<(&'static str, &'static [&'static str])> {
+    match lang {
+        Lang::Python => Some((
+            "(^|[^.[:alnum:]_])(exec|eval|compile)\\(|builtins\\.(exec|eval|compile)|runpy",
+            &["*.py"],
+        )),
+        Lang::TypeScript | Lang::Tsx => Some((
+            "(^|[^.[:alnum:]_$])eval\\(|new Function *\\(|node:vm|['\"]vm['\"]|ShadowRealm|runScripts|child_process|execa|worker_threads|new Worker|browser: *\\{|--browser",
+            &[
+                "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts", "*.json",
+            ],
+        )),
+        Lang::Rust => None,
+    }
 }
 
 /// The code that one run of a runner's head-green changed tests executed, keyed by
@@ -670,6 +691,47 @@ fn has_coverage(prefix: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blind_spots_name_code_run_from_source_text_and_not_lookalikes() {
+        let matches = |lang: Lang, line: &str| {
+            let (pattern, _) = blind_spots(lang).unwrap();
+            regex::Regex::new(pattern).unwrap().is_match(line)
+        };
+        for line in [
+            "exec(src, ns)",
+            "    value = eval(expr)",
+            "code = compile(text, name, \"exec\")",
+            "builtins.exec(src)",
+            "import runpy",
+        ] {
+            assert!(matches(Lang::Python, line), "{line}");
+        }
+        for line in [
+            "PATTERN = re.compile(\"x\")",
+            "self.exec(query)",
+            "executor(1)",
+        ] {
+            assert!(!matches(Lang::Python, line), "{line}");
+        }
+        for line in [
+            "const f = eval(src);",
+            "new Function(src)",
+            "import { runInNewContext } from \"node:vm\";",
+            "import { spawn } from \"node:child_process\";",
+            "test: { browser: { enabled: true } }",
+        ] {
+            assert!(matches(Lang::Tsx, line), "{line}");
+        }
+        for line in [
+            "obj.eval(x)",
+            "evaluate(x)",
+            "const fn = new FunctionCall()",
+        ] {
+            assert!(!matches(Lang::TypeScript, line), "{line}");
+        }
+        assert_eq!(blind_spots(Lang::Rust), None);
+    }
 
     #[test]
     fn an_exact_path_beats_a_longer_suffix_match() {

@@ -657,7 +657,7 @@ pub fn budget_order<T>(items: Vec<T>, key: impl Fn(&T) -> (String, u32)) -> Vec<
 /// imports the module inside `try` and falls back on failure swallows the raise, and the
 /// marker still shows that the module was loaded.
 pub fn canary(lang: Lang, source: &str, marker: &Path) -> String {
-    let marker = js_string(marker);
+    let marker = serde_json::to_string(&marker.to_string_lossy()).expect("a string serializes");
     match lang {
         Lang::Python => {
             // `from __future__` imports must come first, or the module does not compile.
@@ -701,18 +701,12 @@ fn python_after_future_imports(source: &str) -> usize {
 /// or `else if` condition starts, the probe goes inside that condition instead. Returns
 /// None when no statement encloses the line or the result does not parse.
 pub fn sentinel(lang: Lang, source: &str, line: u32) -> Option<String> {
-    marked_sentinel(lang, source, line, None)
-}
-
-/// [`sentinel`], whose raise first writes `marker` when one is given. A marked Python
-/// sentinel calls the helper that [`sentinels`] adds to the text.
-fn marked_sentinel(lang: Lang, source: &str, line: u32, marker: Option<&Path>) -> Option<String> {
     let tree = lang.parse(source)?;
     let row = line.checked_sub(1)? as usize;
     // A line in an `elif` or `else if` condition gets the condition probe or nothing: a
     // sentinel before its statement would run for tests that never evaluate it, and one
     // placed by the line's first statement can land in the previous arm.
-    if let Some(probe) = else_if_sentinel(lang, source, &tree, row, marker) {
+    if let Some(probe) = else_if_sentinel(lang, source, &tree, row) {
         return probe;
     }
     let text_line = source.lines().nth(row)?;
@@ -750,169 +744,16 @@ fn marked_sentinel(lang: Lang, source: &str, line: u32, marker: Option<&Path>) -
     let raise = match lang {
         // SystemExit is not an Exception, so `except Exception` in the code under test
         // cannot swallow the sentinel; pytest and unittest both report it as a failure.
-        Lang::Python => format!("raise {}", python_exit(source, marker)),
-        Lang::TypeScript | Lang::Tsx => ts_throw(marker),
+        Lang::Python => "raise SystemExit(\"titer sentinel\")",
+        Lang::TypeScript | Lang::Tsx => "throw new Error(\"titer sentinel\");",
         // A panic can be caught or expected by `#[should_panic]`, and an abort cannot. The
         // `if true` keeps the code after it reachable, so no unreachable-code lint fires.
-        Lang::Rust => "if true { std::process::abort(); }".to_string(),
+        Lang::Rust => "if true { std::process::abort(); }",
     };
     let out = format!("{}{raise}\n{indent}{}", &source[..start], &source[start..]);
     let had_errors = tree.root_node().has_error();
     let parses = lang.parse(&out).is_some_and(|t| !t.root_node().has_error());
     (had_errors || parses).then_some(out)
-}
-
-/// Sentinels for several lines in one text. Each writes `marker` before it raises, or, in
-/// Python, before it ends the process, so a test that swallows one sentinel and then reaches
-/// another, or that passes anyway, still shows that a probed line ran. Returns the text and the lines that got a sentinel: a line
-/// that gets none alone, or whose sentinel overlaps another line's, is left out. None when no
-/// line gets one or the result does not parse.
-pub fn sentinels(
-    lang: Lang,
-    source: &str,
-    lines: &[u32],
-    marker: &Path,
-) -> Option<(String, Vec<u32>)> {
-    // (start, end, replacement, lines) in `source`.
-    let mut edits: Vec<(usize, usize, String, Vec<u32>)> = Vec::new();
-    for &line in lines {
-        // The edit comes from the marked text, so it holds the whole marked raise.
-        let Some(out) = marked_sentinel(lang, source, line, Some(marker)) else {
-            continue;
-        };
-        let (range, replacement) = edit(source, &out);
-        let replacement = replacement.to_string();
-        match edits
-            .iter_mut()
-            .find(|e| (e.0, e.1) == (range.start, range.end) && e.2 == replacement)
-        {
-            // Lines in one statement share its sentinel.
-            Some(e) => e.3.push(line),
-            None => edits.push((range.start, range.end, replacement, vec![line])),
-        }
-    }
-    edits.sort_by_key(|e| (e.0, e.1));
-    let mut kept: Vec<(usize, usize, String, Vec<u32>)> = Vec::new();
-    for e in edits {
-        if kept.last().is_none_or(|k| k.1 <= e.0) {
-            kept.push(e);
-        }
-    }
-    if kept.is_empty() {
-        return None;
-    }
-    let mut out = source.to_string();
-    for (start, end, replacement, _) in kept.iter().rev() {
-        out.replace_range(*start..*end, replacement);
-    }
-    if lang == Lang::Python {
-        out = python_sentinel_helper(&out, &python_helper_name(source, marker), marker);
-    }
-    let had_errors = lang.parse(source).is_none_or(|t| t.root_node().has_error());
-    let parses = lang.parse(&out).is_some_and(|t| !t.root_node().has_error());
-    if !(had_errors || parses) {
-        return None;
-    }
-    let mut probed: Vec<u32> = kept.into_iter().flat_map(|e| e.3).collect();
-    probed.sort();
-    Some((out, probed))
-}
-
-/// The exception a Python sentinel raises, as an expression. With a marker it calls the
-/// helper that [`python_sentinel_helper`] defines for `source`, which never returns.
-fn python_exit(source: &str, marker: Option<&Path>) -> String {
-    match marker {
-        None => "SystemExit(\"titer sentinel\")".to_string(),
-        Some(m) => format!("{}()", python_helper_name(source, m)),
-    }
-}
-
-/// The name of the sentinel helper for `marker` in `source`: one that `source` never spells,
-/// so the module cannot bind it. The marker path, unique to the run, seeds it.
-fn python_helper_name(source: &str, marker: &Path) -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    marker.hash(&mut hasher);
-    let mut seed = hasher.finish();
-    loop {
-        let name = format!("_titer_sentinel_{seed:016x}");
-        if !source.contains(&name) {
-            return name;
-        }
-        seed = seed.wrapping_add(1);
-    }
-}
-
-/// `source` with the helper that marked Python sentinels call, after any `from __future__`
-/// imports. When the module loads, the helper binds `os.open`, `os.close`, and `os._exit`,
-/// before the module can bind names of its own. When called, it writes `marker` and then
-/// ends the process with `os._exit`, which no test can catch and no audit hook sees. If
-/// binding them fails, or `_exit` returns or raises, the process spins in a loop that
-/// swallows every exception until the run times out. So no failure in the helper lets the
-/// run pass, and its mutants run as usual. `name` comes from [`python_helper_name`] for the
-/// text before any sentinel went in.
-fn python_sentinel_helper(source: &str, name: &str, marker: &Path) -> String {
-    let at = python_after_future_imports(source);
-    let spin = |indent: &str| {
-        format!(
-            "{indent}while True:\n{indent}    try:\n{indent}        while True:\n{indent}            pass\n{indent}    except BaseException:\n{indent}        pass\n"
-        )
-    };
-    format!(
-        "{}try:\n    def {name}(_o=__import__(\"os\").open, _c=__import__(\"os\").close, _f=__import__(\"os\").O_WRONLY | __import__(\"os\").O_CREAT, _e=__import__(\"os\")._exit):\n        try:\n            _c(_o({}, _f))\n        finally:\n            try:\n                _e(70)\n            finally:\n{}except BaseException:\n{}{}",
-        &source[..at],
-        js_string(marker),
-        spin("                "),
-        spin("    "),
-        &source[at..]
-    )
-}
-
-/// What, in a file matching one of the globs, shows that the repo may run code where a
-/// sentinel writes no marker: Python's `exec` or `eval` with its own `__builtins__`, or a
-/// JavaScript `node:vm` context, ShadowRealm, jsdom script, vitest browser mode, or a Node
-/// that disallows code generation from strings. None when `lang` has no sentinel marker.
-pub fn sealed_realm(lang: Lang) -> Option<(&'static str, &'static [&'static str])> {
-    match lang {
-        Lang::Python => Some(("__builtins__|RestrictedPython", &["*.py"])),
-        Lang::TypeScript | Lang::Tsx => Some((
-            "node:vm|['\"]vm['\"]|ShadowRealm|runScripts|browser: *\\{|--browser|disallow-code-generation",
-            &[
-                "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts", "*.json",
-            ],
-        )),
-        Lang::Rust => None,
-    }
-}
-
-/// The statement a TypeScript or JavaScript sentinel throws with, which first writes
-/// `marker` when one is given. As in the canary, a runtime without Node writes no marker.
-/// The marked form runs its code through the realm's own `Function`, reached as a property
-/// of an arrow function, so `process` and `Error` resolve in the global scope and names the
-/// module binds itself, such as its own `Reflect` or `globalThis`, cannot stop the marker.
-/// When no marker exists after the write, it kills its own process, which no test can catch,
-/// so a failed write fails the run.
-fn ts_throw(marker: Option<&Path>) -> String {
-    match marker {
-        None => "throw new Error(\"titer sentinel\");".to_string(),
-        Some(m) => {
-            let body = format!(
-                "const fs = process.getBuiltinModule(\"node:fs\"); try {{ fs.writeFileSync({m}, \"\"); }} catch {{}} if (!fs.existsSync({m})) process.kill(process.pid, \"SIGKILL\"); return new Error(\"titer sentinel\");",
-                m = js_string(m)
-            );
-            format!("throw (() => {{}}).constructor({})();", js_literal(&body))
-        }
-    }
-}
-
-/// `path` as a quoted string literal that Python, JavaScript, and TypeScript all read.
-fn js_string(path: &Path) -> String {
-    js_literal(&path.to_string_lossy())
-}
-
-/// `text` as a quoted string literal that Python, JavaScript, and TypeScript all read.
-fn js_literal(text: &str) -> String {
-    serde_json::to_string(text).expect("a string serializes")
 }
 
 /// The one contiguous edit that turns `before` into `after`: the byte range it replaces in
@@ -957,7 +798,6 @@ fn else_if_sentinel(
     source: &str,
     tree: &tree_sitter::Tree,
     row: usize,
-    marker: Option<&Path>,
 ) -> Option<Option<String>> {
     let mut stack = vec![tree.root_node()];
     let mut condition = None;
@@ -1013,16 +853,14 @@ fn else_if_sentinel(
     let probe = match lang {
         // SystemExit, as in the statement sentinel, so `except Exception` cannot swallow
         // it. A generator's throw raises it directly, so a test that stubs sys.exit cannot.
-        Lang::Python => format!(
-            "(_ for _ in ()).throw({}) or ({cond})",
-            python_exit(source, marker)
-        ),
+        Lang::Python => {
+            format!("(_ for _ in ()).throw(SystemExit(\"titer sentinel\")) or ({cond})")
+        }
         // A comma expression keeps the condition's value and its type narrowing. The probe
         // returns normally in the type checker's view, so the branch stays reachable, and
         // its test cannot be shadowed by a local name.
         Lang::TypeScript | Lang::Tsx => format!(
-            "((() => {{ if (typeof 0 === \"number\") {} }})(), {cond})",
-            ts_throw(marker)
+            "((() => {{ if (typeof 0 === \"number\") throw new Error(\"titer sentinel\"); }})(), {cond})"
         ),
         // An if expression needs no parentheses, so no unused_parens lint fires.
         Lang::Rust => format!("if true {{ std::process::abort() }} else {{ {cond} }}"),
@@ -1308,65 +1146,6 @@ def g():
     }
 
     #[test]
-    fn one_text_holds_the_sentinels_of_several_lines() {
-        let marker = Path::new("/run/m");
-        let py = "def f(x):\n    if x > 1:\n        return 2\n    elif x < 0:\n        return 3\n    y = (x +\n         1)\n    return y\n";
-        let (out, probed) = sentinels(Lang::Python, py, &[3, 4, 7, 8], marker).unwrap();
-        let name = python_helper_name(py, marker);
-        assert!(name.starts_with("_titer_sentinel_"), "{name}");
-        let exit = format!("{name}()");
-        let helper = python_sentinel_helper("", &name, marker);
-        assert!(
-            helper.starts_with("try:\n    def _titer_sentinel_"),
-            "{helper}"
-        );
-        assert!(helper.contains("_o(\"/run/m\", _f)"), "{helper}");
-        assert_eq!(
-            out,
-            format!(
-                "{helper}def f(x):\n    if x > 1:\n        raise {exit}\n        return 2\n    elif (_ for _ in ()).throw({exit}) or (x < 0):\n        return 3\n    raise {exit}\n    y = (x +\n         1)\n    raise {exit}\n    return y\n"
-            )
-        );
-        assert_eq!(probed, vec![3, 4, 7, 8]);
-        // A line that gets no sentinel alone is left out.
-        let ts = "function f(x: number) {\n  if (x > 1) return 2; else if (x < 0) return 0;\n  return x;\n}\n";
-        let (out, probed) = sentinels(Lang::TypeScript, ts, &[2, 3], marker).unwrap();
-        assert_eq!(probed, vec![3]);
-        // The marker code runs through the realm's own Function, so it sees only globals.
-        let throw = r#"throw (() => {}).constructor("const fs = process.getBuiltinModule(\"node:fs\"); try { fs.writeFileSync(\"/run/m\", \"\"); } catch {} if (!fs.existsSync(\"/run/m\")) process.kill(process.pid, \"SIGKILL\"); return new Error(\"titer sentinel\");")();"#;
-        assert!(out.contains(&format!("  {throw}\n  return x;")), "{out}");
-        assert_eq!(sentinels(Lang::TypeScript, ts, &[2], marker), None);
-        // A probed statement that starts like the sentinel still gets the whole marked raise.
-        let raises = "def f():\n    raise SystemExit(2)\n";
-        let (out, _) = sentinels(Lang::Python, raises, &[2], marker).unwrap();
-        assert_eq!(
-            out,
-            format!("{helper}def f():\n    raise {exit}\n    raise SystemExit(2)\n")
-        );
-        // The marked probe of an else-if condition is JavaScript as well as TypeScript.
-        let js = "function f(x) {\n  if (x > 1) {\n    return 2;\n  } else if (x < 0) {\n    return 0;\n  }\n  return x;\n}\n";
-        let (out, probed) = sentinels(Lang::TypeScript, js, &[4], marker).unwrap();
-        assert_eq!(probed, vec![4]);
-        assert!(
-            out.contains(
-                &("} else if ((() => { if (typeof 0 === \"number\") ".to_string()
-                    + throw
-                    + " })(), (x < 0)) {")
-            ),
-            "{out}"
-        );
-        assert!(!out.contains(" as "), "{out}");
-    }
-
-    #[test]
-    fn edits_are_the_changed_span() {
-        assert_eq!(edit("a > b", "a >= b"), (3..3, "="));
-        assert_eq!(edit("x = 1\n", "x = 2\n"), (4..5, "2"));
-        assert_eq!(edit("\u{e9}a", "\u{e8}a"), (0..2, "\u{e8}"));
-        assert_eq!(edit("aa", "aaa"), (2..2, "a"));
-    }
-
-    #[test]
     fn else_if_sentinels_probe_their_own_condition() {
         let ts = "function f(x: number) {\n  if (x > 1) {\n    return 2;\n  } else if (x < 0) {\n    return 0;\n  }\n  return x;\n}\n";
         assert_eq!(
@@ -1477,5 +1256,13 @@ def g():
             excluded: vec!["this.store['put']".into()],
         };
         assert!(bracketed.skips("this.store['put']"));
+    }
+
+    #[test]
+    fn edits_are_the_changed_span() {
+        assert_eq!(edit("a > b", "a >= b"), (3..3, "="));
+        assert_eq!(edit("x = 1\n", "x = 2\n"), (4..5, "2"));
+        assert_eq!(edit("\u{e9}a", "\u{e8}a"), (0..2, "\u{e8}"));
+        assert_eq!(edit("aa", "aaa"), (2..2, "a"));
     }
 }

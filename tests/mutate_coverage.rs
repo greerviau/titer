@@ -239,48 +239,6 @@ fn with_vitest_coverage_mutants_no_changed_test_runs_start_no_process() {
     );
 }
 
-/// A test that runs app.py's text through exec, so coverage sees none of it. It swallows f's
-/// sentinel, falls back to g, and swallows g's too, so a run with both sentinels passes.
-fn swallowing_repo(python: &str) -> Fixture {
-    let repo = Fixture::new();
-    repo.write(
-        "titer.toml",
-        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
-    )
-    .write(
-        "app.py",
-        "def f(x):\n    return x\n\n\ndef g(x):\n    return x\n",
-    );
-    repo.commit_all("base");
-    repo.git(&["checkout", "-q", "-b", "fix"]);
-    repo.write(
-        "app.py",
-        "def f(x):\n    return x * 2\n\n\ndef g(x):\n    return x - 7\n",
-    )
-    .write(
-        "test_app.py",
-        "import pathlib\n\nimport app\n\n\ndef test_exec():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    try:\n        try:\n            value = ns[\"f\"](2)\n        except SystemExit:\n            value = ns[\"g\"](2)\n        assert value == 4\n    except SystemExit:\n        pass\n",
-    );
-    repo
-}
-
-#[test]
-fn a_sentinel_a_test_swallows_still_sends_its_mutants_to_run() {
-    let without = check(&swallowing_repo(&fixture_python()));
-
-    let report = check(&swallowing_repo(&fixture_python_with_coverage()));
-
-    let outcome = |report: &Value| -> Vec<(u64, String)> {
-        outcomes(report).into_iter().map(|o| (o.0, o.1)).collect()
-    };
-    let f = on_line(&report, 2);
-    assert!(
-        !f.is_empty() && f.iter().all(|o| o.0 == "killed"),
-        "{report:#}"
-    );
-    assert_eq!(outcome(&report), outcome(&without), "{report:#}");
-}
-
 #[test]
 fn a_survivor_on_a_line_coverage_shows_ran_needs_no_sentinel_run() {
     let run_with = |python: &str| -> (Value, usize) {
@@ -324,52 +282,6 @@ fn a_survivor_on_a_line_coverage_shows_ran_needs_no_sentinel_run() {
     assert_eq!(outcome(&with), outcome(&without));
     assert_eq!(sentinels_with, 0, "{with:#}");
     assert!(sentinels_without > 0, "{without:#}");
-}
-
-/// A test that runs app.py's text through exec and catches every SystemExit, checking only
-/// an integer code, so it swallows a sentinel that raises before `raise SystemExit(2)`.
-fn raising_repo(python: &str) -> Fixture {
-    let repo = Fixture::new();
-    repo.write(
-        "titer.toml",
-        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
-    )
-    .write("app.py", "def f():\n    raise SystemExit(1)\n");
-    repo.commit_all("base");
-    repo.git(&["checkout", "-q", "-b", "fix"]);
-    repo.write("app.py", "def f():\n    raise SystemExit(2)\n").write(
-        "test_app.py",
-        "import pathlib\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    try:\n        ns[\"f\"]()\n    except SystemExit as e:\n        if isinstance(e.code, int):\n            assert e.code == 2\n",
-    );
-    repo
-}
-
-#[test]
-fn a_sentinel_before_a_statement_that_starts_like_it_still_marks_its_run() {
-    let without = check(&raising_repo(&fixture_python()));
-
-    let report = check(&raising_repo(&fixture_python_with_coverage()));
-
-    let outcome = |report: &Value| -> Vec<(String, String)> {
-        let mut got: Vec<(String, String)> = report["mutants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| {
-                (
-                    m["operator"].as_str().unwrap().to_string(),
-                    m["outcome"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect();
-        got.sort();
-        got
-    };
-    assert!(
-        outcome(&report).contains(&("increment_int".to_string(), "killed".to_string())),
-        "{report:#}"
-    );
-    assert_eq!(outcome(&report), outcome(&without), "{report:#}");
 }
 
 #[test]
@@ -437,7 +349,7 @@ fn shadowing_repo(python: &str) -> Fixture {
 }
 
 #[test]
-fn a_sentinel_marks_its_run_in_a_module_that_defines_its_own_open() {
+fn exec_of_a_module_that_defines_its_own_open_still_kills() {
     let without = check(&shadowing_repo(&fixture_python()));
 
     let report = check(&shadowing_repo(&fixture_python_with_coverage()));
@@ -448,8 +360,38 @@ fn a_sentinel_marks_its_run_in_a_module_that_defines_its_own_open() {
     assert_eq!(killed, on_line(&without, 9), "{report:#}");
 }
 
+/// A test that runs `f`'s source alone, from `inspect.getsource`, in a fresh namespace, and
+/// catches NameError.
+fn getsource_repo(python: &str) -> Fixture {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
+    )
+    .write("app.py", "def f(x):\n    return x\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.py", "def f(x):\n    return x * 2\n").write(
+        "test_app.py",
+        "import inspect\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(inspect.getsource(app.f), ns)\n    try:\n        assert ns[\"f\"](3) == 6\n    except NameError:\n        pass\n",
+    );
+    repo
+}
+
+#[test]
+fn exec_of_a_function_source_in_a_fresh_namespace_still_kills() {
+    let without = check(&getsource_repo(&fixture_python()));
+
+    let report = check(&getsource_repo(&fixture_python_with_coverage()));
+
+    let killed = on_line(&report, 2);
+    assert_eq!(killed.len(), 3, "{report:#}");
+    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
+    assert_eq!(killed, on_line(&without, 2), "{report:#}");
+}
+
 /// A test that runs app.py's text through exec while an audit hook denies frame
-/// introspection, and catches what a sentinel raises there.
+/// introspection, and catches the PermissionError.
 fn denied_introspection_repo(python: &str) -> Fixture {
     let repo = Fixture::new();
     repo.write(
@@ -467,7 +409,7 @@ fn denied_introspection_repo(python: &str) -> Fixture {
 }
 
 #[test]
-fn a_sentinel_whose_setup_an_audit_hook_denies_still_sends_its_mutants_to_run() {
+fn exec_under_an_audit_hook_that_denies_introspection_still_kills() {
     let without = check(&denied_introspection_repo(&fixture_python()));
 
     let report = check(&denied_introspection_repo(&fixture_python_with_coverage()));
@@ -478,71 +420,8 @@ fn a_sentinel_whose_setup_an_audit_hook_denies_still_sends_its_mutants_to_run() 
     assert_eq!(killed, on_line(&without, 2), "{report:#}");
 }
 
-/// A module that defines `_titer_sentinel` itself, run through exec by a test that catches
-/// every SystemExit.
-fn colliding_helper_repo(python: &str) -> Fixture {
-    let repo = Fixture::new();
-    let module = |body: &str| {
-        format!("def _titer_sentinel():\n    return SystemExit()\n\n\ndef f(x):\n    {body}\n")
-    };
-    repo.write(
-        "titer.toml",
-        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
-    )
-    .write("app.py", &module("return x"));
-    repo.commit_all("base");
-    repo.git(&["checkout", "-q", "-b", "fix"]);
-    repo.write("app.py", &module("return x * 2")).write(
-        "test_app.py",
-        "import pathlib\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    try:\n        assert ns[\"f\"](3) == 6\n    except SystemExit:\n        pass\n",
-    );
-    repo
-}
-
-#[test]
-fn a_sentinel_marks_its_run_in_a_module_that_defines_a_name_like_its_helper() {
-    let without = check(&colliding_helper_repo(&fixture_python()));
-
-    let report = check(&colliding_helper_repo(&fixture_python_with_coverage()));
-
-    let killed = on_line(&report, 6);
-    assert_eq!(killed.len(), 3, "{report:#}");
-    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
-    assert_eq!(killed, on_line(&without, 6), "{report:#}");
-}
-
-/// A test that runs app.py's text through exec while `__import__` refuses `os`, and catches
-/// the ImportError.
-fn blocked_import_repo(python: &str) -> Fixture {
-    let repo = Fixture::new();
-    repo.write(
-        "titer.toml",
-        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
-    )
-    .write("app.py", "def f(x):\n    return x\n");
-    repo.commit_all("base");
-    repo.git(&["checkout", "-q", "-b", "fix"]);
-    repo.write("app.py", "def f(x):\n    return x * 2\n").write(
-        "test_app.py",
-        "import builtins\nimport pathlib\n\nimport app\n\n\ndef test_f(monkeypatch):\n    original = builtins.__import__\n\n    def restricted(name, *args, **kwargs):\n        if name == \"os\":\n            raise ImportError(\"os is unavailable\")\n        return original(name, *args, **kwargs)\n\n    text = pathlib.Path(app.__file__).read_text()\n    ns = {}\n    with monkeypatch.context() as m:\n        m.setattr(builtins, \"__import__\", restricted)\n        try:\n            exec(text, ns)\n            assert ns[\"f\"](3) == 6\n        except ImportError:\n            pass\n",
-    );
-    repo
-}
-
-#[test]
-fn a_sentinel_whose_helper_cannot_import_os_still_sends_its_mutants_to_run() {
-    let without = check(&blocked_import_repo(&fixture_python()));
-
-    let report = check(&blocked_import_repo(&fixture_python_with_coverage()));
-
-    let killed = on_line(&report, 2);
-    assert_eq!(killed.len(), 3, "{report:#}");
-    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
-    assert_eq!(killed, on_line(&without, 2), "{report:#}");
-}
-
 /// A module with its own `Reflect` and `globalThis`, run through `new Function` by
-/// a test that catches the sentinel's Error.
+/// a test that catches any Error that names a titer sentinel.
 fn shadowing_vitest_repo() -> Fixture {
     let repo = Fixture::new();
     let module = |body: &str| {
@@ -567,7 +446,7 @@ fn shadowing_vitest_repo() -> Fixture {
 }
 
 #[test]
-fn a_javascript_sentinel_marks_its_run_in_a_module_that_shadows_its_globals() {
+fn new_function_of_a_module_that_shadows_its_globals_still_kills() {
     let with_deps = |deps: PathBuf| {
         let repo = shadowing_vitest_repo();
         std::os::unix::fs::symlink(deps, repo.path().join("node_modules")).unwrap();
@@ -584,7 +463,7 @@ fn a_javascript_sentinel_marks_its_run_in_a_module_that_shadows_its_globals() {
 }
 
 /// A test that runs app.js's text in a fresh `node:vm` context, which has no `process`, and
-/// catches the sentinel's Error.
+/// catches any Error that names a titer sentinel.
 fn vm_vitest_repo() -> Fixture {
     let repo = Fixture::new();
     let module = |body: &str| format!("export function f(x) {{\n  {body}\n}}\n");
@@ -621,38 +500,8 @@ fn code_run_in_a_vm_context_without_process_still_kills() {
     assert_eq!(killed, on_line(&without, 2), "{report:#}");
 }
 
-/// A test that runs app.py's text through exec with its own `__builtins__`, which has no
-/// `open`, and catches what a sentinel raises there.
-fn restricted_builtins_repo(python: &str) -> Fixture {
-    let repo = Fixture::new();
-    repo.write(
-        "titer.toml",
-        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
-    )
-    .write("app.py", "def f(x):\n    return x\n");
-    repo.commit_all("base");
-    repo.git(&["checkout", "-q", "-b", "fix"]);
-    repo.write("app.py", "def f(x):\n    return x * 2\n").write(
-        "test_app.py",
-        "import pathlib\n\nimport app\n\n\ndef test_f():\n    ns = {\"__builtins__\": {}}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    try:\n        assert ns[\"f\"](3) == 6\n    except (SystemExit, LookupError):\n        pass\n",
-    );
-    repo
-}
-
-#[test]
-fn code_run_through_exec_with_its_own_builtins_still_kills() {
-    let without = check(&restricted_builtins_repo(&fixture_python()));
-
-    let report = check(&restricted_builtins_repo(&fixture_python_with_coverage()));
-
-    let killed = on_line(&report, 2);
-    assert_eq!(killed.len(), 3, "{report:#}");
-    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
-    assert_eq!(killed, on_line(&without, 2), "{report:#}");
-}
-
 /// A test that runs app.py's text through exec while an audit hook denies every open for
-/// writing, through `open` or `os.open`, and catches what a sentinel raises there.
+/// writing, through `open` or `os.open`, and catches the PermissionError.
 fn denied_write_repo(python: &str) -> Fixture {
     let repo = Fixture::new();
     repo.write(
@@ -670,48 +519,10 @@ fn denied_write_repo(python: &str) -> Fixture {
 }
 
 #[test]
-fn a_sentinel_whose_marker_write_fails_still_sends_its_mutants_to_run() {
+fn exec_under_an_audit_hook_that_denies_writes_still_kills() {
     let without = check(&denied_write_repo(&fixture_python()));
 
     let report = check(&denied_write_repo(&fixture_python_with_coverage()));
-
-    let killed = on_line(&report, 2);
-    assert_eq!(killed.len(), 3, "{report:#}");
-    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
-    assert_eq!(killed, on_line(&without, 2), "{report:#}");
-}
-
-/// A test that stubs `fs.writeFileSync`, runs app.js's text through `new Function`, and
-/// catches the sentinel's Error.
-fn stubbed_write_vitest_repo() -> Fixture {
-    let repo = Fixture::new();
-    let module = |body: &str| format!("export function f(x) {{\n  {body}\n}}\n");
-    repo.write(".gitignore", "node_modules\n")
-        .write(
-            "titer.toml",
-            "[[runner]]\nkind = \"vitest\"\ncommand = [\"npx\", \"--no-install\", \"vitest\", \"run\"]\n",
-        )
-        .write("package.json", "{\n  \"type\": \"module\"\n}\n")
-        .write("app.js", &module("return x;"));
-    repo.commit_all("base");
-    repo.git(&["checkout", "-q", "-b", "fix"]);
-    repo.write("app.js", &module("return x * 2;")).write(
-        "app.test.js",
-        "import { it, expect, vi } from \"vitest\";\nimport fs from \"node:fs\";\nimport * as app from \"./app.js\";\n\nit(\"runs f\", () => {\n  const src = fs.readFileSync(new URL(\"./app.js\", import.meta.url), \"utf8\");\n  const f = new Function(src.replaceAll(\"export \", \"\") + \"\\nreturn f;\")();\n  const stub = vi.spyOn(fs, \"writeFileSync\").mockImplementation(() => {});\n  try {\n    expect(f(3)).toBe(6);\n  } catch (e) {\n    if (!String(e?.message ?? e).includes(\"titer sentinel\")) throw e;\n  } finally {\n    stub.mockRestore();\n  }\n  expect(typeof app.f).toBe(\"function\");\n});\n",
-    );
-    repo
-}
-
-#[test]
-fn a_javascript_sentinel_whose_marker_write_fails_still_sends_its_mutants_to_run() {
-    let with_deps = |deps: PathBuf| {
-        let repo = stubbed_write_vitest_repo();
-        std::os::unix::fs::symlink(deps, repo.path().join("node_modules")).unwrap();
-        check(&repo)
-    };
-    let without = with_deps(fixture_node_modules());
-
-    let report = with_deps(fixture_node_modules_with_coverage());
 
     let killed = on_line(&report, 2);
     assert_eq!(killed.len(), 3, "{report:#}");
