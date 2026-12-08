@@ -194,17 +194,7 @@ fn run_pass(
         report.timing.scan_ms = Some(elapsed_ms(tier_started));
     }
     if ctx.wants(Tier::Prove) || ctx.wants(Tier::Mutate) {
-        // Mutants come first, so the head run records coverage only of files that have them.
-        let generated = if ctx.wants(Tier::Mutate) {
-            mutate::generate(&ctx)
-        } else {
-            Ok(Vec::new())
-        };
-        let coverage = generated
-            .as_deref()
-            .map(mutate::coverage_files)
-            .unwrap_or_default();
-        let Some((heads, head)) = head_tier(&ctx, &mut report, &coverage)? else {
+        let Some((heads, head)) = head_tier(&ctx, &mut report)? else {
             stop(&mut report, Stop::Head);
             report.timing.total_ms = elapsed_ms(started);
             return Ok(report);
@@ -230,7 +220,7 @@ fn run_pass(
         }
         if ctx.wants(Tier::Mutate) {
             let tier_started = Instant::now();
-            match mutate::run(&ctx, &heads, head, generated, agent.mutants) {
+            match mutate::run(&ctx, &heads, head, agent.mutants) {
                 Ok(mutation) => {
                     report.mutants = mutation.mutants;
                     report.warnings.extend(mutation.warnings);
@@ -260,13 +250,11 @@ fn stop(report: &mut Report, at: Stop) {
     report.partial.as_mut().expect("set above").stopped = Some(at);
 }
 
-/// Runs the changed tests on head, recording their coverage of the `(runner, file)` pairs
-/// in `coverage`, and reports their head results, which prove replaces with verdicts.
-/// Returns None, with the gate set to error, when a changed test fails on head.
+/// Runs the changed tests on head and reports their head results, which prove replaces
+/// with verdicts. Returns None, with the gate set to error, when a changed test fails on head.
 fn head_tier(
     ctx: &Context,
     report: &mut Report,
-    coverage: &[(usize, String)],
 ) -> anyhow::Result<Option<(Vec<HeadRun>, Worktree)>> {
     let head = Worktree::create(
         &ctx.session.git,
@@ -282,7 +270,6 @@ fn head_tier(
         &ctx.detection,
         &head,
         head_timeout,
-        coverage,
     )?;
     report.tests = heads
         .iter()
@@ -360,7 +347,7 @@ fn crap_tier(ctx: &Context, report: &mut Report) -> anyhow::Result<()> {
     } else {
         None
     };
-    let coverage = match text.as_deref().map(crate::coverage::Coverage::parse) {
+    let coverage = match text.as_deref().map(crate::crap::Coverage::parse) {
         Some(Ok(c)) => Some(c),
         Some(Err(e)) => {
             report.warnings.push(format!("cannot read coverage: {e:#}"));

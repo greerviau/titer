@@ -245,24 +245,17 @@ impl Runner {
 
     /// The repo's command, run in the runner's cwd inside the worktree, with `args` appended.
     pub(crate) fn command(&self, worktree: &Path, args: &[String]) -> Command {
-        let mut cmd = self.program(worktree, &self.config.command);
-        cmd.args(args);
-        cmd
-    }
-
-    /// `argv` run the way the repo's command runs: in the runner's cwd inside the worktree,
-    /// with the runner's environment.
-    pub(crate) fn program(&self, worktree: &Path, argv: &[String]) -> Command {
         // A relative program with a slash, such as `.venv/bin/python`, is relative to the
         // runner's cwd in the worktree.
-        let program = Path::new(&argv[0]);
+        let program = Path::new(&self.config.command[0]);
         let program = if program.is_relative() && program.components().count() > 1 {
             self.cwd_in(worktree).join(program)
         } else {
             program.to_path_buf()
         };
         let mut cmd = Command::new(program);
-        cmd.args(&argv[1..])
+        cmd.args(&self.config.command[1..])
+            .args(args)
             .current_dir(self.cwd_in(worktree))
             // Runners must not cache bytecode: a mutant and its original can share a size
             // and an mtime second, and a stale .pyc would run the wrong code.
