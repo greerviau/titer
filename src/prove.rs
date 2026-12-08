@@ -25,6 +25,9 @@ pub struct HeadRun {
     pub cases: Vec<TestCase>,
     pub results: Vec<CaseResult>,
     pub run: TestRun,
+    /// The coverage the run recorded, when the runner has a coverage tool and every changed
+    /// test passed under it.
+    pub coverage: Option<crate::coverage::Pending>,
 }
 
 impl HeadRun {
@@ -48,13 +51,15 @@ impl HeadRun {
     }
 }
 
-/// Runs each runner's changed tests on head.
+/// Runs each runner's changed tests on head, recording their coverage of the
+/// `(runner, file)` pairs in `coverage`.
 pub fn run_head(
     session: &Session,
     runners: &[Runner],
     detection: &Detection,
     head: &Worktree,
     timeout: Duration,
+    coverage: &[(usize, String)],
 ) -> anyhow::Result<Vec<HeadRun>> {
     let mut out = Vec::new();
     for (i, runner) in runners.iter().enumerate() {
@@ -62,14 +67,21 @@ pub fn run_head(
         if cases.is_empty() {
             continue;
         }
-        let run = runner.run(&RunRequest {
+        let req = RunRequest {
             worktree: &head.path,
             selection: Selection::Tests(&cases),
             fail_fast: false,
             timeout: Some(timeout),
             deadline: crate::deadline::Deadline::NONE,
             scratch: &session.run_dir.join("logs"),
-        })?;
+        };
+        let files: Vec<String> = coverage
+            .iter()
+            .filter(|(r, _)| *r == i)
+            .map(|(_, f)| f.clone())
+            .collect();
+        let dir = session.run_dir.join(&format!("coverage-{i}"));
+        let (run, coverage) = crate::coverage::run_head(runner, &req, &dir, &files)?;
         let results = cases
             .iter()
             .map(|c| {
@@ -97,6 +109,7 @@ pub fn run_head(
             cases,
             results,
             run,
+            coverage,
         });
     }
     Ok(out)
