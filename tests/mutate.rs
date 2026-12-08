@@ -557,7 +557,7 @@ fn vitest_repo(budget: &str, files: &[(&str, &str)]) -> Fixture {
         .write(
             "titer.toml",
             &format!(
-                "[[runner]]\nkind = \"vitest\"\ncommand = [\"npx\", \"--no-install\", \"vitest\", \"run\"]\n\n[mutate]\nbudget = \"{budget}\"\n"
+                "[[runner]]\nkind = \"vitest\"\ncommand = [\"node_modules/.bin/vitest\", \"run\"]\n\n[mutate]\nbudget = \"{budget}\"\n"
             ),
         )
         .write("package.json", "{\n  \"type\": \"module\"\n}\n");

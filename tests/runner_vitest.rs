@@ -557,3 +557,37 @@ fn a_fallback_after_the_warm_vitest_dies_gets_only_the_time_left() {
         started.elapsed()
     );
 }
+
+#[test]
+fn a_command_that_wraps_vitest_keeps_what_the_wrapper_sets() {
+    let repo = fixture();
+    repo.write(
+        "web/src/env.test.ts",
+        "import { it, expect } from \"vitest\";\n\nit(\"sees the wrapper\", () => {\n  expect(process.env.FROM_COMMAND).toBe(\"yes\");\n});\n",
+    );
+    let toml = format!(
+        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"env\", \"FROM_COMMAND=yes\", \"{}\", \"run\"]\n",
+        fixture_node_modules().join(".bin/vitest").display()
+    );
+    let runner = Runner::new(Config::parse(&toml).unwrap().runners.remove(0));
+    let cases = vec![case(
+        &runner,
+        "web/src/env.test.ts",
+        &[],
+        "sees the wrapper",
+        3,
+    )];
+    let mut warm = Warm::default();
+
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let first = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    let second = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+
+    assert_eq!(statuses(&fresh, &cases), [CaseResult::Passed], "{fresh:?}");
+    assert_eq!(statuses(&first, &cases), [CaseResult::Passed], "{first:?}");
+    assert_eq!(
+        statuses(&second, &cases),
+        [CaseResult::Passed],
+        "{second:?}"
+    );
+}

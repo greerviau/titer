@@ -44,6 +44,14 @@ fn exec_process(
     selectors: &[String],
     spent: Duration,
 ) -> anyhow::Result<RunOutput> {
+    // A fallback after waiting on a warm vitest can find its own timeout already spent.
+    if req.timeout.is_some_and(|t| spent >= t) {
+        let limit = Limit {
+            timeout: Some(Duration::ZERO),
+            at_deadline: false,
+        };
+        return Ok(timed_out(limit, Instant::now()));
+    }
     let mut args = run_flags(runner, req.worktree, req.fail_fast);
     args.push(format!("--outputFile={}", report.display()));
     args.extend(selectors.iter().cloned());
@@ -394,16 +402,22 @@ impl Server {
     }
 }
 
-/// The server's vitest arguments: the repo's command from its `vitest` program on, which
-/// must run `vitest run`. None for a command that does not name vitest, such as a package
-/// script, since only vitest's own arguments can configure the server.
+/// The server's vitest arguments, for a command that is the vitest program itself, or
+/// `node` with vitest's entry script, followed by `run`. None for any other command, such
+/// as a package script or a wrapper like `env` or `npx`, whose own effect on the run the
+/// server could not reproduce.
 fn server_argv(command: &[String]) -> Option<Vec<String>> {
-    let at = command.iter().position(|part| {
+    let is_vitest = |part: &String| {
         matches!(
             Path::new(part).file_name().and_then(|n| n.to_str()),
             Some("vitest" | "vitest.mjs")
         )
-    })?;
+    };
+    let at = match command {
+        [first, ..] if is_vitest(first) => 0,
+        [node, script, ..] if node == "node" && is_vitest(script) => 1,
+        _ => return None,
+    };
     let rest = &command[at + 1..];
     if rest.first().map(String::as_str) != Some("run") {
         return None;
@@ -670,9 +684,19 @@ mod tests {
                 "v.ts".into()
             ])
         );
+        assert_eq!(argv(&["npx", "--no-install", "vitest", "run"]), None);
         assert_eq!(
-            argv(&["npx", "--no-install", "vitest", "run"]),
-            Some(vec!["vitest".into(), "run".into()])
+            argv(&["env", "FROM_COMMAND=yes", "node_modules/.bin/vitest", "run"]),
+            None
+        );
+        assert_eq!(
+            argv(&[
+                "node",
+                "--expose-gc",
+                "node_modules/vitest/vitest.mjs",
+                "run"
+            ]),
+            None
         );
         assert_eq!(
             argv(&["node", "node_modules/vitest/vitest.mjs", "run"]),
