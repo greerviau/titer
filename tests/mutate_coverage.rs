@@ -14,10 +14,10 @@ const APP_BASE: &str = "def double(x):\n    return x\n";
 const APP_HEAD: &str = "def double(x):\n    return x * 2\n\n\ndef never(x):\n    return x - 7\n";
 
 /// Logs, for every pytest process, whether app.py still holds never's original line, so the
-/// log shows each run of a mutant of never.
+/// log shows each run of a mutant of never, and whether it holds the canary.
 fn conftest(log: &Path) -> String {
     format!(
-        "import pathlib\n\n_text = (pathlib.Path(__file__).parent / \"app.py\").read_text()\nwith open({log:?}, \"a\") as out:\n    out.write(\"original\\n\" if \"return x - 7\\n\" in _text else \"mutated\\n\")\n",
+        "import pathlib\n\n_text = (pathlib.Path(__file__).parent / \"app.py\").read_text()\nwith open({log:?}, \"a\") as out:\n    out.write(\"original\\n\" if \"return x - 7\\n\" in _text else \"mutated\\n\")\n    if \"titer canary\" in _text:\n        out.write(\"canary\\n\")\n",
         log = log.display().to_string()
     )
 }
@@ -41,10 +41,14 @@ fn python_repo(python: &str) -> Fixture {
 }
 
 fn runs_of_mutated_never(repo: &Fixture) -> usize {
+    logged(repo, "mutated")
+}
+
+fn logged(repo: &Fixture, entry: &str) -> usize {
     std::fs::read_to_string(repo.scratch().join("runs.log"))
         .unwrap_or_default()
         .lines()
-        .filter(|l| *l == "mutated")
+        .filter(|l| *l == entry)
         .count()
 }
 
@@ -97,6 +101,8 @@ fn with_coverage_mutants_no_changed_test_runs_start_no_process() {
         "{report:#}"
     );
     assert_eq!(runs_of_mutated_never(&repo), 0, "{report:#}");
+    // Coverage shows that the head worktree loads app.py, so it needs no canary.
+    assert_eq!(logged(&repo, "canary"), 0, "{report:#}");
     assert!(
         on_line(&report, 2).iter().all(|o| o.0 == "killed"),
         "{report:#}"
@@ -120,6 +126,7 @@ fn without_coverage_every_mutant_runs() {
         "{report:#}"
     );
     assert_eq!(runs_of_mutated_never(&repo), never.len(), "{report:#}");
+    assert_eq!(logged(&repo, "canary"), 1, "{report:#}");
     // Coverage changes which mutants run, never their outcomes.
     let outcome = |report: &Value| -> Vec<(u64, String)> {
         outcomes(report).into_iter().map(|o| (o.0, o.1)).collect()
@@ -128,7 +135,7 @@ fn without_coverage_every_mutant_runs() {
 }
 
 #[test]
-fn coverage_that_changes_a_test_result_is_not_used() {
+fn a_test_that_fails_under_coverage_leaves_every_mutant_running() {
     let repo = python_repo(&fixture_python_with_coverage());
     repo.write(
         "test_app.py",
@@ -137,6 +144,7 @@ fn coverage_that_changes_a_test_result_is_not_used() {
 
     let report = check(&repo);
 
+    // The head run repeats without coverage, so the test stays green and every mutant runs.
     let never = on_line(&report, 6);
     assert!(
         !never.is_empty()
@@ -146,9 +154,8 @@ fn coverage_that_changes_a_test_result_is_not_used() {
         "{report:#}"
     );
     assert_eq!(runs_of_mutated_never(&repo), never.len(), "{report:#}");
-    let warnings = report["warnings"].to_string();
     assert!(
-        warnings.contains("coverage") && warnings.contains("did not pass"),
+        on_line(&report, 2).iter().all(|o| o.0 == "killed"),
         "{report:#}"
     );
 }
@@ -230,4 +237,91 @@ fn with_vitest_coverage_mutants_no_changed_test_runs_start_no_process() {
         on_line(&report, 2).iter().all(|o| o.0 == "killed"),
         "{report:#}"
     );
+}
+
+/// A test that runs app.py's text through exec, so coverage sees none of it. It swallows f's
+/// sentinel, falls back to g, and swallows g's too, so a run with both sentinels passes.
+fn swallowing_repo(python: &str) -> Fixture {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
+    )
+    .write(
+        "app.py",
+        "def f(x):\n    return x\n\n\ndef g(x):\n    return x\n",
+    );
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write(
+        "app.py",
+        "def f(x):\n    return x * 2\n\n\ndef g(x):\n    return x - 7\n",
+    )
+    .write(
+        "test_app.py",
+        "import pathlib\n\nimport app\n\n\ndef test_exec():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    try:\n        try:\n            value = ns[\"f\"](2)\n        except SystemExit:\n            value = ns[\"g\"](2)\n        assert value == 4\n    except SystemExit:\n        pass\n",
+    );
+    repo
+}
+
+#[test]
+fn a_sentinel_a_test_swallows_still_sends_its_mutants_to_run() {
+    let without = check(&swallowing_repo(&fixture_python()));
+
+    let report = check(&swallowing_repo(&fixture_python_with_coverage()));
+
+    let outcome = |report: &Value| -> Vec<(u64, String)> {
+        outcomes(report).into_iter().map(|o| (o.0, o.1)).collect()
+    };
+    let f = on_line(&report, 2);
+    assert!(
+        !f.is_empty() && f.iter().all(|o| o.0 == "killed"),
+        "{report:#}"
+    );
+    assert_eq!(outcome(&report), outcome(&without), "{report:#}");
+}
+
+#[test]
+fn a_survivor_on_a_line_coverage_shows_ran_needs_no_sentinel_run() {
+    let run_with = |python: &str| -> (Value, usize) {
+        let repo = Fixture::new();
+        let log = repo.scratch().join("sentinels.log");
+        repo.write(
+            "titer.toml",
+            &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
+        )
+        .write(
+            "conftest.py",
+            &format!(
+                "import pathlib\n\nif \"titer sentinel\" in (pathlib.Path(__file__).parent / \"app.py\").read_text():\n    with open({:?}, \"a\") as out:\n        out.write(\"sentinel\\n\")\n",
+                log.display().to_string()
+            ),
+        )
+        .write("app.py", APP_BASE);
+        repo.commit_all("base");
+        repo.git(&["checkout", "-q", "-b", "fix"]);
+        // double(0) cannot tell `* 2` from `/ 2` or `* 3`, so those mutants survive.
+        repo.write("app.py", "def double(x):\n    return x * 2\n")
+            .write(
+                "test_app.py",
+                "from app import double\n\n\ndef test_double():\n    assert double(0) == 0\n",
+            );
+        let report = check(&repo);
+        let sentinels = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        (report, sentinels)
+    };
+
+    let (with, sentinels_with) = run_with(&fixture_python_with_coverage());
+    let (without, sentinels_without) = run_with(&fixture_python());
+
+    let outcome = |report: &Value| -> Vec<(u64, String)> {
+        outcomes(report).into_iter().map(|o| (o.0, o.1)).collect()
+    };
+    assert!(outcome(&with).iter().any(|o| o.1 == "survived"), "{with:#}");
+    assert_eq!(outcome(&with), outcome(&without));
+    assert_eq!(sentinels_with, 0, "{with:#}");
+    assert!(sentinels_without > 0, "{without:#}");
 }

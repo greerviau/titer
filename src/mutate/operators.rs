@@ -756,11 +756,33 @@ pub fn sentinel(lang: Lang, source: &str, line: u32) -> Option<String> {
     (had_errors || parses).then_some(out)
 }
 
-/// Sentinels for several lines in one text, so one run that stays green shows that no
-/// selected test executes any of them. Returns the text and the lines that got a sentinel:
-/// a line that gets none alone, or whose sentinel overlaps another line's, is left out.
-/// None when no line gets one or the result does not parse.
-pub fn sentinels(lang: Lang, source: &str, lines: &[u32]) -> Option<(String, Vec<u32>)> {
+/// Sentinels for several lines in one text. Each writes `marker` before it raises, so a
+/// test that swallows one sentinel and then reaches another, or that passes anyway, still
+/// shows that a probed line ran. Returns the text and the lines that got a sentinel: a line
+/// that gets none alone, or whose sentinel overlaps another line's, is left out. None when no
+/// line gets one or the result does not parse.
+pub fn sentinels(
+    lang: Lang,
+    source: &str,
+    lines: &[u32],
+    marker: &Path,
+) -> Option<(String, Vec<u32>)> {
+    let path = serde_json::to_string(&marker.to_string_lossy()).expect("a string serializes");
+    let (raise, marked) = match lang {
+        Lang::Python => (
+            "SystemExit(\"titer sentinel\")",
+            format!("(open({path}, \"w\").close() or SystemExit(\"titer sentinel\"))"),
+        ),
+        // As in the canary, a runtime without Node writes no marker.
+        Lang::TypeScript | Lang::Tsx => (
+            "throw new Error(\"titer sentinel\");",
+            format!(
+                "{{ try {{ (globalThis as any).process?.getBuiltinModule?.(\"node:fs\")?.writeFileSync({path}, \"\"); }} catch {{}} throw new Error(\"titer sentinel\"); }}"
+            ),
+        ),
+        // An abort ends the test process, so no test can swallow it.
+        Lang::Rust => ("", String::new()),
+    };
     // (start, end, replacement, lines) in `source`.
     let mut edits: Vec<(usize, usize, String, Vec<u32>)> = Vec::new();
     for &line in lines {
@@ -768,13 +790,18 @@ pub fn sentinels(lang: Lang, source: &str, lines: &[u32]) -> Option<(String, Vec
             continue;
         };
         let (range, replacement) = edit(source, &out);
+        let replacement = if raise.is_empty() {
+            replacement.to_string()
+        } else {
+            replacement.replace(raise, &marked)
+        };
         match edits
             .iter_mut()
             .find(|e| (e.0, e.1) == (range.start, range.end) && e.2 == replacement)
         {
             // Lines in one statement share its sentinel.
             Some(e) => e.3.push(line),
-            None => edits.push((range.start, range.end, replacement.to_string(), vec![line])),
+            None => edits.push((range.start, range.end, replacement, vec![line])),
         }
     }
     edits.sort_by_key(|e| (e.0, e.1));
@@ -1192,19 +1219,26 @@ def g():
 
     #[test]
     fn one_text_holds_the_sentinels_of_several_lines() {
+        let marker = Path::new("/run/m");
         let py = "def f(x):\n    if x > 1:\n        return 2\n    elif x < 0:\n        return 3\n    y = (x +\n         1)\n    return y\n";
-        let (out, probed) = sentinels(Lang::Python, py, &[3, 4, 7, 8]).unwrap();
+        let (out, probed) = sentinels(Lang::Python, py, &[3, 4, 7, 8], marker).unwrap();
+        let exit = "(open(\"/run/m\", \"w\").close() or SystemExit(\"titer sentinel\"))";
         assert_eq!(
             out,
-            "def f(x):\n    if x > 1:\n        raise SystemExit(\"titer sentinel\")\n        return 2\n    elif (_ for _ in ()).throw(SystemExit(\"titer sentinel\")) or (x < 0):\n        return 3\n    raise SystemExit(\"titer sentinel\")\n    y = (x +\n         1)\n    raise SystemExit(\"titer sentinel\")\n    return y\n"
+            format!(
+                "def f(x):\n    if x > 1:\n        raise {exit}\n        return 2\n    elif (_ for _ in ()).throw({exit}) or (x < 0):\n        return 3\n    raise {exit}\n    y = (x +\n         1)\n    raise {exit}\n    return y\n"
+            )
         );
         assert_eq!(probed, vec![3, 4, 7, 8]);
         // A line that gets no sentinel alone is left out.
         let ts = "function f(x: number) {\n  if (x > 1) return 2; else if (x < 0) return 0;\n  return x;\n}\n";
-        let (out, probed) = sentinels(Lang::TypeScript, ts, &[2, 3]).unwrap();
+        let (out, probed) = sentinels(Lang::TypeScript, ts, &[2, 3], marker).unwrap();
         assert_eq!(probed, vec![3]);
-        assert_eq!(out, sentinel(Lang::TypeScript, ts, 3).unwrap());
-        assert_eq!(sentinels(Lang::TypeScript, ts, &[2]), None);
+        assert!(
+            out.contains("  { try { (globalThis as any).process?.getBuiltinModule?.(\"node:fs\")?.writeFileSync(\"/run/m\", \"\"); } catch {} throw new Error(\"titer sentinel\"); }\n  return x;"),
+            "{out}"
+        );
+        assert_eq!(sentinels(Lang::TypeScript, ts, &[2], marker), None);
     }
 
     #[test]

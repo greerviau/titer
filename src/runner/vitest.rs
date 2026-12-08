@@ -26,22 +26,22 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
     run_with(runner, req, &["--coverage.enabled=false".to_string()])
 }
 
-/// Runs the selection with the repo's coverage provider, which writes istanbul JSON to
-/// `coverage-final.json` in `reports`.
+/// Runs the selection with the repo's coverage provider measuring the `include` files,
+/// relative to the runner's cwd, which writes istanbul JSON to `coverage-final.json` in
+/// `reports`.
 pub fn run_with_coverage(
     runner: &Runner,
     req: &RunRequest,
     reports: &std::path::Path,
+    include: &[String],
 ) -> anyhow::Result<TestRun> {
-    run_with(
-        runner,
-        req,
-        &[
-            "--coverage.enabled=true".to_string(),
-            "--coverage.reporter=json".to_string(),
-            format!("--coverage.reportsDirectory={}", reports.display()),
-        ],
-    )
+    let mut args = vec![
+        "--coverage.enabled=true".to_string(),
+        "--coverage.reporter=json".to_string(),
+        format!("--coverage.reportsDirectory={}", reports.display()),
+    ];
+    args.extend(include.iter().map(|f| format!("--coverage.include={f}")));
+    run_with(runner, req, &args)
 }
 
 fn run_with(runner: &Runner, req: &RunRequest, coverage: &[String]) -> anyhow::Result<TestRun> {

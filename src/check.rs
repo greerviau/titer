@@ -96,7 +96,17 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
         report.timing.scan_ms = Some(elapsed_ms(tier_started));
     }
     if ctx.wants(Tier::Prove) || ctx.wants(Tier::Mutate) {
-        let Some((heads, head)) = head_tier(&ctx, &mut report)? else {
+        // Mutants come first, so the head run records coverage only of files that have them.
+        let generated = if ctx.wants(Tier::Mutate) {
+            mutate::generate(&ctx)
+        } else {
+            Ok(Vec::new())
+        };
+        let coverage = generated
+            .as_deref()
+            .map(mutate::coverage_files)
+            .unwrap_or_default();
+        let Some((heads, head)) = head_tier(&ctx, &mut report, &coverage)? else {
             report.timing.total_ms = elapsed_ms(started);
             return Ok(report);
         };
@@ -129,7 +139,7 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
                 },
             };
             report.warnings.extend(agent.warnings);
-            match mutate::run(&ctx, &heads, head, agent.mutants) {
+            match mutate::run(&ctx, &heads, head, generated, agent.mutants) {
                 Ok(mutation) => {
                     report.mutants = mutation.mutants;
                     report.warnings.extend(mutation.warnings);
@@ -151,11 +161,13 @@ pub fn run(cwd: &Path, options: &CheckOptions) -> anyhow::Result<Report> {
     Ok(report)
 }
 
-/// Runs the changed tests on head. Returns None, with the gate set to error, when a changed
-/// test fails on head.
+/// Runs the changed tests on head, recording their coverage of the `(runner, file)` pairs
+/// in `coverage`. Returns None, with the gate set to error, when a changed test fails on
+/// head.
 fn head_tier(
     ctx: &Context,
     report: &mut Report,
+    coverage: &[(usize, String)],
 ) -> anyhow::Result<Option<(Vec<HeadRun>, Worktree)>> {
     let head = Worktree::create(
         &ctx.session.git,
@@ -171,6 +183,7 @@ fn head_tier(
         &ctx.detection,
         &head,
         head_timeout,
+        coverage,
     )?;
     let red: Vec<String> = heads
         .iter()

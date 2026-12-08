@@ -1,11 +1,10 @@
-//! Line coverage. The CRAP tier reads a coverage file that the repo writes. The mutate tier
-//! collects the coverage of each runner's head-green changed tests itself, with the repo's
-//! own command, to find the mutants that no changed test can reach.
+//! Line coverage. The CRAP tier reads a coverage file that the repo writes. For the mutate
+//! tier, the head run of each runner's changed tests records coverage itself, with the
+//! repo's own command, to find the mutants that no changed test can reach.
 //!
-//! pytest and unittest: the changed tests run once more with `COVERAGE_PROCESS_START`, which
-//! makes coverage.py's `.pth` file start coverage in the test process and in every Python
-//! process it starts. vitest: the changed tests run once more with the repo's coverage
-//! provider. Cargo has none.
+//! pytest and unittest: the head run sets `COVERAGE_PROCESS_START`, which makes coverage.py's
+//! `.pth` file start coverage in the test process and in every Python process it starts.
+//! vitest: the head run adds the repo's coverage provider. Cargo has none.
 //!
 //! Coverage misses code that runs under another file name, such as source text passed to
 //! `exec` or `eval`, and code in a process the tool does not start in, so the mutate tier
@@ -20,7 +19,7 @@ use serde_json::Value;
 
 use crate::config::RunnerKind;
 use crate::deadline::Deadline;
-use crate::runner::{CaseResult, RunRequest, Runner, Selection, TestCase};
+use crate::runner::{CaseResult, RunRequest, Runner, Selection, TestRun};
 use crate::xml;
 
 /// Line coverage per file: line number to whether any test ran it.
@@ -205,215 +204,279 @@ impl Executed {
             }
             Some(FileCover::Statements(statements)) => {
                 // Statement ranges say nothing about which part of a multi-line edit ran.
-                if end_line != line || offset > source.len() || !source.is_char_boundary(offset) {
-                    return false;
-                }
-                let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
-                let column = source[line_start..offset].encode_utf16().count() as u32;
-                let contains = |s: &&Statement| {
-                    s.start <= (line, column)
-                        && (s.end.0 > line
-                            || (s.end.0 == line && s.end.1.is_none_or(|c| column < c)))
-                };
                 // The innermost statement: one that never ran ran nothing inside it.
-                statements
-                    .iter()
-                    .filter(contains)
-                    .max_by_key(|s| s.start)
-                    .is_some_and(|s| !s.ran)
+                end_line == line
+                    && innermost(statements, source, offset, line).is_some_and(|s| !s.ran)
+            }
+        }
+    }
+
+    /// True when the data shows code of `file` that ran: the run loaded that file from the
+    /// worktree, since a path outside it is left out of the data.
+    pub fn loaded(&self, file: &str) -> bool {
+        match self.files.get(file) {
+            None => false,
+            Some(FileCover::Lines(lines)) => lines.values().any(|ran| *ran),
+            Some(FileCover::Statements(statements)) => statements.iter().any(|s| s.ran),
+        }
+    }
+
+    /// True only when the data shows that the tests ran the statement that starts `line` of
+    /// `file`, where a sentinel for the line would go. `source` is the file's head text.
+    pub fn ran(&self, file: &str, source: &str, line: u32) -> bool {
+        match self.files.get(file) {
+            None => false,
+            Some(FileCover::Lines(lines)) => lines.get(&line) == Some(&true),
+            Some(FileCover::Statements(statements)) => {
+                let Some(start) = line_start(source, line) else {
+                    return false;
+                };
+                let text = source[start..].lines().next().unwrap_or("");
+                let indent = text.len() - text.trim_start().len();
+                innermost(statements, source, start + indent, line).is_some_and(|s| s.ran)
             }
         }
     }
 }
 
-/// The outcome of collecting coverage for one runner.
+/// The byte offset where 1-based `line` starts.
+fn line_start(source: &str, line: u32) -> Option<usize> {
+    if line == 1 {
+        return Some(0);
+    }
+    source
+        .match_indices('\n')
+        .nth(line.checked_sub(2)? as usize)
+        .map(|(i, _)| i + 1)
+}
+
+/// The innermost statement that holds byte `offset` of `source`, which is on `line`.
+fn innermost<'a>(
+    statements: &'a [Statement],
+    source: &str,
+    offset: usize,
+    line: u32,
+) -> Option<&'a Statement> {
+    if offset > source.len() || !source.is_char_boundary(offset) {
+        return None;
+    }
+    let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let column = source[line_start..offset].encode_utf16().count() as u32;
+    statements
+        .iter()
+        .filter(|s| {
+            s.start <= (line, column)
+                && (s.end.0 > line || (s.end.0 == line && s.end.1.is_none_or(|c| column < c)))
+        })
+        .max_by_key(|s| s.start)
+}
+
+/// The outcome of reading the coverage of a head run.
 #[derive(Debug, Clone)]
 pub enum Collected {
-    /// The runner has no coverage tool installed, or no time was left to run it.
+    /// The deadline left no time to read the data.
     Missing,
     Ready(Executed),
-    /// The tool ran but its data cannot be trusted.
+    /// The tool ran but its data cannot be read.
     Failed(String),
 }
 
-/// Runs the green changed tests `cases` once more with the runner's coverage tool in
-/// `worktree`, keeping its files in `dir`. Every case must pass again, or the data may not
-/// show what the mutant runs execute.
-pub fn collect(
-    runner: &Runner,
-    worktree: &Path,
-    dir: &Path,
-    cases: &[TestCase],
-    timeout: Duration,
-    deadline: Deadline,
-) -> Collected {
-    if cases.is_empty() {
-        return Collected::Missing;
-    }
-    let collected = match runner.config.kind {
-        RunnerKind::Pytest | RunnerKind::Unittest => {
-            collect_python(runner, worktree, dir, cases, timeout, deadline)
-        }
-        RunnerKind::Vitest => collect_vitest(runner, worktree, dir, cases, timeout, deadline),
-        RunnerKind::Cargo => return Collected::Missing,
-    };
-    match collected {
-        Ok(Some(executed)) => Collected::Ready(executed),
-        Ok(None) => Collected::Missing,
-        Err(e) => Collected::Failed(format!("{e:#}")),
-    }
+/// Coverage data that a head run recorded and that still needs reading.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    tool: Tool,
+    dir: PathBuf,
 }
 
-/// Fails unless every case passed.
-fn all_passed(
-    run: &crate::runner::TestRun,
-    runner: &Runner,
-    cases: &[TestCase],
-) -> anyhow::Result<()> {
-    if let Some(case) = cases
-        .iter()
-        .find(|c| run.result_for(c, &runner.config.cwd) != CaseResult::Passed)
-    {
-        anyhow::bail!("{} did not pass in the coverage run", case.id);
-    }
-    Ok(())
+#[derive(Debug, Clone)]
+enum Tool {
+    /// The argv prefix that runs the runner's Python.
+    CoveragePy(Vec<String>),
+    Vitest,
 }
 
-fn collect_python(
+/// Runs a runner's changed tests on head, measuring the repo-relative source `files` with
+/// its coverage tool when one is installed, and keeping the tool's files in `dir`. The
+/// coverage run counts only when every selected test passes under it; otherwise the tests
+/// run again without coverage, so coverage never changes a head result.
+pub fn run_head(
     runner: &Runner,
-    worktree: &Path,
+    req: &RunRequest,
     dir: &Path,
-    cases: &[TestCase],
-    timeout: Duration,
-    deadline: Deadline,
-) -> anyhow::Result<Option<Executed>> {
-    let Some(python) = python_for(runner, worktree) else {
-        return Ok(None);
+    files: &[String],
+) -> anyhow::Result<(TestRun, Option<Pending>)> {
+    let Selection::Tests(cases) = req.selection else {
+        return Ok((runner.run(req)?, None));
     };
-    if !python_prefixes(runner, worktree, &python)
-        .iter()
-        .any(|prefix| has_coverage(prefix))
-    {
-        return Ok(None);
-    }
+    let Some(tool) = tool(runner, req.worktree).filter(|_| !files.is_empty()) else {
+        return Ok((runner.run(req)?, None));
+    };
     let logs = dir.join("logs");
     std::fs::create_dir_all(&logs)?;
+    let measured = match &tool {
+        Tool::CoveragePy(_) => {
+            let mut measured = runner.clone();
+            let paths: Vec<PathBuf> = roots(req.worktree)
+                .iter()
+                .flat_map(|root| files.iter().map(|f| root.join(f)))
+                .collect();
+            measured.config.env.extend(python_env(dir, &paths)?);
+            measured.run(req)?
+        }
+        Tool::Vitest => {
+            let include: Vec<String> = files
+                .iter()
+                .map(|f| crate::runner::cwd_relative(f, &runner.config.cwd))
+                .collect();
+            crate::runner::vitest::run_with_coverage(runner, req, &dir.join("reports"), &include)?
+        }
+    };
+    let passed = !measured.timed_out
+        && cases
+            .iter()
+            .all(|c| measured.result_for(c, &runner.config.cwd) == CaseResult::Passed);
+    if !passed {
+        return Ok((runner.run(req)?, None));
+    }
+    let pending = Pending {
+        tool,
+        dir: dir.to_path_buf(),
+    };
+    Ok((measured, Some(pending)))
+}
+
+/// The coverage tool the runner's environment has installed, if any. titer reads the
+/// installed packages rather than running anything, so a check without one costs nothing.
+fn tool(runner: &Runner, worktree: &Path) -> Option<Tool> {
+    match runner.config.kind {
+        RunnerKind::Pytest | RunnerKind::Unittest => {
+            let python = python_for(runner, worktree)?;
+            python_prefixes(runner, worktree, &python)
+                .iter()
+                .any(|prefix| has_coverage(prefix))
+                .then_some(Tool::CoveragePy(python))
+        }
+        RunnerKind::Vitest => runner
+            .cwd_in(worktree)
+            .ancestors()
+            .take_while(|d| d.starts_with(worktree))
+            .any(|d| {
+                ["coverage-v8", "coverage-istanbul"]
+                    .iter()
+                    .any(|p| d.join("node_modules/@vitest").join(p).exists())
+            })
+            .then_some(Tool::Vitest),
+        RunnerKind::Cargo => None,
+    }
+}
+
+/// The coverage.py settings that measure the absolute `paths`, written into `dir`, and the
+/// environment that makes the runner's own command load them through coverage.py's `.pth`
+/// file.
+fn python_env(dir: &Path, paths: &[PathBuf]) -> anyhow::Result<Vec<(String, String)>> {
     let rc = dir.join("coveragerc");
     let data = dir.join("data");
     // Parallel data files keep a subprocess from overwriting the test process's data, and
     // the patches save the data of subprocesses, forked children, and `os._exit`.
     // sys.monitoring costs far less than a trace function; before Python 3.12 coverage.py
-    // warns and falls back to its default core.
+    // warns and falls back to its default core. Measuring only the mutated files keeps
+    // tracing and the report small.
+    let include: String = paths
+        .iter()
+        .map(|p| format!("\n    {}", p.display()))
+        .collect();
     std::fs::write(
         &rc,
         format!(
-            "[run]\nparallel = true\npatch = fork, _exit, subprocess\ncore = sysmon\ndata_file = {}\n",
+            "[run]\nparallel = true\npatch = fork, _exit, subprocess\ncore = sysmon\ndata_file = {}\ninclude ={include}\n",
             data.display()
         ),
     )?;
-    let mut measured = runner.clone();
-    measured.config.env.extend([
+    Ok(vec![
         (
             "COVERAGE_PROCESS_START".to_string(),
             rc.display().to_string(),
         ),
         ("COVERAGE_FILE".to_string(), data.display().to_string()),
-    ]);
-    let run = measured.run(&RunRequest {
-        worktree,
-        selection: Selection::Tests(cases),
-        fail_fast: false,
-        timeout: Some(timeout),
-        deadline,
-        scratch: &logs,
-    })?;
-    if run.past_deadline {
-        return Ok(None);
-    }
-    all_passed(&run, runner, cases)?;
-    let started = std::fs::read_dir(dir)?
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().starts_with("data."));
-    if !started {
-        anyhow::bail!("coverage.py wrote no data");
-    }
-    let json = dir.join("coverage.json");
-    // One process combines the data files and writes the JSON, which saves a Python start.
-    let mut argv = python.clone();
-    argv.extend([
-        "-c".to_string(),
-        "import coverage, sys; c = coverage.Coverage(config_file=sys.argv[1]); c.combine(); c.json_report(outfile=sys.argv[2])".to_string(),
-        rc.display().to_string(),
-        json.display().to_string(),
-    ]);
-    let mut cmd = runner.program(worktree, &argv);
-    // COVERAGE_FILE beats the config's data_file, so an inherited one would point
-    // coverage.py at data outside the run dir.
-    cmd.env_remove("COVERAGE_PROCESS_START")
-        .env("COVERAGE_FILE", &data);
-    let out = crate::runner::run_limited(cmd, deadline.limit(Some(timeout)), &logs)?;
-    if out.past_deadline {
-        return Ok(None);
-    }
-    if !out.success() {
-        anyhow::bail!(
-            "coverage.py could not read its data: {}",
-            crate::runner::output_tail(&out)
-        );
-    }
-    let text = std::fs::read_to_string(&json).context("coverage.py wrote no JSON")?;
-    let roots = roots(worktree);
-    let mut executed = Executed::default();
-    for (reported, lines) in parse_coverage_py(&text)?.files {
-        if let Some(file) = repo_path(&reported, &roots, &runner.config.cwd) {
-            executed.files.insert(file, FileCover::Lines(lines));
-        }
-    }
-    Ok(Some(executed))
+    ])
 }
 
-fn collect_vitest(
-    runner: &Runner,
-    worktree: &Path,
-    dir: &Path,
-    cases: &[TestCase],
-    timeout: Duration,
-    deadline: Deadline,
-) -> anyhow::Result<Option<Executed>> {
-    let cwd = runner.cwd_in(worktree);
-    let installed = cwd
-        .ancestors()
-        .take_while(|d| d.starts_with(worktree))
-        .any(|d| {
-            ["coverage-v8", "coverage-istanbul"]
-                .iter()
-                .any(|p| d.join("node_modules/@vitest").join(p).exists())
-        });
-    if !installed {
-        return Ok(None);
+impl Pending {
+    /// Reads the data the head run in `worktree` recorded.
+    pub fn read(
+        &self,
+        runner: &Runner,
+        worktree: &Path,
+        timeout: Duration,
+        deadline: Deadline,
+    ) -> Collected {
+        let read = match &self.tool {
+            Tool::CoveragePy(python) => {
+                self.read_python(python, runner, worktree, timeout, deadline)
+            }
+            Tool::Vitest => std::fs::read_to_string(self.dir.join("reports/coverage-final.json"))
+                .context("vitest wrote no coverage report")
+                .and_then(|text| parse_istanbul(&text, &roots(worktree), &runner.config.cwd))
+                .map(Some),
+        };
+        match read {
+            Ok(Some(executed)) => Collected::Ready(executed),
+            Ok(None) => Collected::Missing,
+            Err(e) => Collected::Failed(format!("{e:#}")),
+        }
     }
-    let reports = dir.join("reports");
-    let logs = dir.join("logs");
-    std::fs::create_dir_all(&logs)?;
-    let run = crate::runner::vitest::run_with_coverage(
-        runner,
-        &RunRequest {
-            worktree,
-            selection: Selection::Tests(cases),
-            fail_fast: false,
-            timeout: Some(timeout),
-            deadline,
-            scratch: &logs,
-        },
-        &reports,
-    )?;
-    if run.past_deadline {
-        return Ok(None);
+
+    fn read_python(
+        &self,
+        python: &[String],
+        runner: &Runner,
+        worktree: &Path,
+        timeout: Duration,
+        deadline: Deadline,
+    ) -> anyhow::Result<Option<Executed>> {
+        let dir = &self.dir;
+        let started = std::fs::read_dir(dir)?
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("data."));
+        if !started {
+            anyhow::bail!("coverage.py wrote no data");
+        }
+        let rc = dir.join("coveragerc");
+        let json = dir.join("coverage.json");
+        // One process combines the data files and writes the JSON, which saves a Python start.
+        let mut argv = python.to_vec();
+        argv.extend([
+            "-c".to_string(),
+            "import coverage, sys; c = coverage.Coverage(config_file=sys.argv[1]); c.combine(); c.json_report(outfile=sys.argv[2])".to_string(),
+            rc.display().to_string(),
+            json.display().to_string(),
+        ]);
+        let mut cmd = runner.program(worktree, &argv);
+        // COVERAGE_FILE beats the config's data_file, so an inherited one would point
+        // coverage.py at data outside the run dir.
+        cmd.env_remove("COVERAGE_PROCESS_START")
+            .env("COVERAGE_FILE", dir.join("data"));
+        let out =
+            crate::runner::run_limited(cmd, deadline.limit(Some(timeout)), &dir.join("logs"))?;
+        if out.past_deadline {
+            return Ok(None);
+        }
+        if !out.success() {
+            anyhow::bail!(
+                "coverage.py could not read its data: {}",
+                crate::runner::output_tail(&out)
+            );
+        }
+        let text = std::fs::read_to_string(&json).context("coverage.py wrote no JSON")?;
+        let roots = roots(worktree);
+        let mut executed = Executed::default();
+        for (reported, lines) in parse_coverage_py(&text)?.files {
+            if let Some(file) = repo_path(&reported, &roots, &runner.config.cwd) {
+                executed.files.insert(file, FileCover::Lines(lines));
+            }
+        }
+        Ok(Some(executed))
     }
-    all_passed(&run, runner, cases)?;
-    let text = std::fs::read_to_string(reports.join("coverage-final.json"))
-        .context("vitest wrote no coverage report")?;
-    parse_istanbul(&text, &roots(worktree), &runner.config.cwd).map(Some)
 }
 
 /// Each file's statements from istanbul JSON. A file with a statement that has no counter
@@ -652,6 +715,12 @@ mod tests {
         assert!(!never("api/pkg/m.py", 7, 7));
         assert!(!never("api/pkg/n.py", 5, 5));
         assert_eq!(executed.files.len(), 2);
+        assert!(executed.ran("api/pkg/m.py", "", 4));
+        assert!(executed.loaded("api/pkg/m.py"));
+        assert!(!executed.loaded("api/pkg/n.py"));
+        assert!(!executed.ran("api/pkg/m.py", "", 5));
+        assert!(!executed.ran("api/pkg/m.py", "", 7));
+        assert!(!executed.ran("api/pkg/n.py", "", 4));
     }
 
     #[test]
@@ -684,6 +753,11 @@ mod tests {
         let offset = source.find("1;").unwrap();
         assert!(!executed.never_ran("src/m.ts", source, offset, 3, 4));
         assert!(!executed.never_ran("src/n.ts", "x;", 0, 1, 1));
+        // A sentinel goes before the statement that starts the line.
+        assert!(executed.ran("src/m.ts", source, 2));
+        assert!(!executed.ran("src/m.ts", source, 3));
+        assert!(executed.ran("src/m.ts", source, 4));
+        assert!(!executed.ran("src/m.ts", source, 1));
     }
 
     #[test]
