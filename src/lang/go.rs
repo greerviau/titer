@@ -28,7 +28,15 @@ pub fn find_tests(root: Node, source: &str) -> Vec<TestDef> {
         let skip = skips_at_top(body, t, source);
         out.push(test_def(Vec::new(), name, func, func, skip));
         let mut suite = vec![name.to_string()];
-        find_subtests(body, t, source, &mut suite, skip, &mut out);
+        find_subtests(
+            body,
+            t,
+            body_scope(body),
+            source,
+            &mut suite,
+            skip,
+            &mut out,
+        );
     }
     out
 }
@@ -41,7 +49,7 @@ fn is_test_name(name: &str) -> bool {
 }
 
 /// The name of a function's only parameter when its type is `*testing.T`, under any
-/// import name for the package.
+/// import name for the package, or "" when the parameter is unnamed.
 fn testing_t_param<'a>(func: Node, source: &'a str) -> Option<&'a str> {
     let params = func.child_by_field_name("parameters")?;
     let [param] = children(params)
@@ -63,8 +71,10 @@ fn testing_t_param<'a>(func: Node, source: &'a str) -> Option<&'a str> {
         let mut cursor = param.walk();
         param.children_by_field_name("name", &mut cursor).collect()
     };
+    // An unnamed parameter gives no name that a `Run` or `Skip` call could use.
     match names[..] {
         [name] if is_t => Some(text(name, source)),
+        [] if is_t => Some(""),
         _ => None,
     }
 }
@@ -88,6 +98,7 @@ fn test_def(suite: Vec<String>, name: &str, span: Node, func: Node, skip: bool) 
 fn find_subtests(
     node: Node,
     t: &str,
+    home: usize,
     source: &str,
     suite: &mut Vec<String>,
     skip: bool,
@@ -99,8 +110,11 @@ fn find_subtests(
         if header_binds(child, t, source) {
             continue;
         }
-        if binds(child, t, source) {
-            find_subtests(child, t, source, suite, skip, out);
+        // `t, err := ...` in the block that declares `t` assigns to it; Go allows no
+        // redeclaration there.
+        let reuses = child.kind() == "short_var_declaration" && node.id() == home;
+        if binds(child, t, source) && !reuses {
+            find_subtests(child, t, home, source, suite, skip, out);
             return;
         }
         if let Some((name, func, inner_t)) = subtest(child, t, source) {
@@ -109,7 +123,7 @@ fn find_subtests(
             out.push(test_def(suite.clone(), &name, child, func, skip));
             if let Some(body) = body {
                 suite.push(name);
-                find_subtests(body, inner_t, source, suite, skip, out);
+                find_subtests(body, inner_t, body_scope(body), source, suite, skip, out);
                 suite.pop();
             }
             continue;
@@ -118,9 +132,17 @@ fn find_subtests(
         let unnamed_run =
             child.kind() == "call_expression" && method_on(child, t, source) == Some("Run");
         if !unnamed_run && !shadows(child, t, source) {
-            find_subtests(child, t, source, suite, skip, out);
+            find_subtests(child, t, home, source, suite, skip, out);
         }
     }
+}
+
+/// The id of the statement list of a function body, the block its parameters belong to.
+fn body_scope(body: Node) -> usize {
+    children(body)
+        .into_iter()
+        .find(|c| c.kind() == "statement_list")
+        .map_or(usize::MAX, |l| l.id())
 }
 
 /// Whether a declaration, short variable declaration, range clause, or type switch alias
@@ -511,11 +533,11 @@ func TestOuter(t *testing.T) {
 		t.Run("switch", func(t *testing.T) {})
 	}
 	t.Run("real", func(t *testing.T) {
-		var t, u = other(), 1
-		t.Run("after var", func(t *testing.T) {})
+		{
+			var t, u = other(), 1
+			t.Run("after var", func(t *testing.T) {})
+		}
 	})
-	t := runner{}
-	t.Run("after short var", func(t *testing.T) {})
 }
 "#;
         let names: Vec<String> = find_tests(Lang::Go, source, PythonStyle::Pytest)
@@ -523,6 +545,51 @@ func TestOuter(t *testing.T) {
             .map(|t| t.name)
             .collect();
         assert_eq!(names, vec!["TestOuter", "real"]);
+    }
+
+    #[test]
+    fn a_short_declaration_in_the_test_block_reuses_t() {
+        let source = r#"package p
+
+func TestOuter(t *testing.T) {
+	t, err := t, error(nil)
+	_ = err
+	t.Run("real", func(u *testing.T) {
+		u, n := u, 1
+		_ = n
+		u.Run("inner", func(t *testing.T) {})
+	})
+}
+"#;
+        let names: Vec<String> = find_tests(Lang::Go, source, PythonStyle::Pytest)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, vec!["TestOuter", "real", "inner"]);
+    }
+
+    #[test]
+    fn unnamed_t_parameters_still_make_tests() {
+        let source = r#"package p
+
+func TestUnnamed(*testing.T) {}
+
+func TestNamed(t *testing.T) {
+	t.Run("unnamed callback", func(*testing.T) {})
+	t.Run("named", func(t *testing.T) {
+		t.Skip()
+	})
+}
+"#;
+        assert_eq!(
+            summary(&find_tests(Lang::Go, source, PythonStyle::Pytest)),
+            vec![
+                "TestUnnamed 3-3 func 3",
+                "TestNamed 5-10 func 5",
+                "TestNamed/unnamed callback 6-6 func 6",
+                "TestNamed/named 7-9 func 7 skip",
+            ]
+        );
     }
 
     #[test]
