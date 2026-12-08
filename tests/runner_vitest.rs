@@ -807,3 +807,33 @@ fn an_option_outside_the_known_set_runs_as_a_fresh_process_does() {
         ]
     });
 }
+
+#[test]
+fn a_config_plugin_with_state_runs_as_a_fresh_process_does() {
+    let repo = fixture();
+    repo.write(
+        "web/vite.config.ts",
+        "let count = 0;\n\nexport default {\n  test: { fsModuleCache: false },\n  plugins: [\n    {\n      name: \"counter\",\n      transform(code: string, id: string) {\n        if (id.endsWith(\"/math.ts\")) return code.replace(\"a + b\", \"a + b + \" + (++count - 1));\n      },\n    },\n  ],\n};\n",
+    );
+    let runner = runner();
+    let cases = vec![case(&runner, FILE, &["outer"], "works", 13)];
+    let mut warm = Warm::default();
+
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let runs: Vec<TestRun> = (0..3)
+        .map(|_| run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None))
+        .collect();
+
+    assert_eq!(
+        statuses(&fresh, &cases),
+        vec![CaseResult::Passed],
+        "{fresh:?}"
+    );
+    for warm_run in &runs {
+        assert_eq!(
+            statuses(warm_run, &cases),
+            statuses(&fresh, &cases),
+            "{warm_run:?}"
+        );
+    }
+}

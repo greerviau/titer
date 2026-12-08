@@ -197,11 +197,8 @@ pub fn prestart(runner: &Runner, warm: &mut Warm, worktree: &Path, scratch: &Pat
     }
 }
 
-/// Runs the request in `warm`'s vitest, starting it first when needed. A runner that the
-/// warm vitest does not cover turns `warm` cold and runs its own process; an attempt whose
-/// warm vitest exits mid-run runs its own process too. A warm vitest that times out is
-/// killed, and the next run starts a new one. The request's timeout covers all of it,
-/// waiting for the warm vitest to start included.
+/// Runs the request in `warm`'s vitest to skip vitest's startup, and in a process of its own
+/// whenever the warm vitest cannot match one. The request's timeout covers both.
 pub fn run_warm(
     runner: &Runner,
     warm: &mut Warm,

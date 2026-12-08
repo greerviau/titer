@@ -1,12 +1,8 @@
-// titer's warm vitest: one vitest instance, created through vitest's own node API from the
-// repo's command-line arguments, that runs one selection per request line on stdin.
-//
-// argv: TAG VITEST_PACKAGE_DIR VITEST_ARGS...  (VITEST_ARGS start with "vitest", as parseCLI
-// expects). vitest loads from the package dir, the install that the repo's command runs.
-// Request: {"filters": [...], "output": "/abs/report.json", "invalidate": ["/abs/file", ...]}
-// Each reply is one stdout line that starts with TAG and holds JSON. The first reply is
-// {"ready": true, "deps": [config files]} or {"ready": false, "reason": "..."}; each request gets
-// {"exit": CODE, "log": "..."}, where log is what vitest printed during the run.
+// titer's warm vitest: one vitest, built from the repo's own command through vitest's node API,
+// runs every mutant's tests so that each mutant skips vitest's startup. It reports itself
+// unsupported whenever it cannot show that a run matches a fresh `vitest run`, and titer then
+// runs a process per mutant.
+// argv: TAG VITEST_PACKAGE_DIR VITEST_ARGS...; requests and replies are one JSON line each.
 import { Writable } from "node:stream";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
@@ -104,6 +100,16 @@ const stale = projects.find(
 );
 if (stale) {
   unsupported("a project's config does not let one vitest run like a fresh one");
+}
+// A plugin lives in this process, so whatever state it keeps carries from one run into the
+// next. Only vite's and vitest's own plugins are known not to change what a run transforms.
+const own = (name) => /^(vite:|vitest|builtin:)/.test(name ?? "") || name === "alias";
+const custom = projects
+  .flatMap((p) => p.vite?.config?.plugins ?? [{ name: "unknown" }])
+  .map((plugin) => plugin?.name)
+  .filter((name) => !own(name));
+if (custom.length) {
+  unsupported(`the config uses plugins that may keep state between runs: ${[...new Set(custom)].join(", ")}`);
 }
 await vitest.standalone();
 log = "";
