@@ -180,15 +180,41 @@ fn unique_stamp() -> String {
 
 /// Runs `cmd` to completion in its own process group with piped output, like
 /// `Command::output`, so a signal kills it too. Used for git, whose filters and hooks can
-/// start their own children.
+/// start their own children. Once the leader exits the group is killed, so a descendant
+/// that holds the pipes open cannot keep the call waiting.
 pub fn output(mut cmd: Command) -> std::io::Result<std::process::Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (child, group) = spawn_tracked(&mut cmd)?;
-    let result = child.wait_with_output();
+    let (mut child, group) = spawn_tracked(&mut cmd)?;
+    let stdout = child.stdout.take().map(read_in_background);
+    let stderr = child.stderr.take().map(read_in_background);
+    let status = child.wait();
     finish(group);
-    result
+    Ok(std::process::Output {
+        status: status?,
+        stdout: join_reader(stdout)?,
+        stderr: join_reader(stderr)?,
+    })
+}
+
+type Reader = std::thread::JoinHandle<std::io::Result<Vec<u8>>>;
+
+fn read_in_background(mut pipe: impl std::io::Read + Send + 'static) -> Reader {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn join_reader(reader: Option<Reader>) -> std::io::Result<Vec<u8>> {
+    match reader {
+        Some(reader) => reader
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("pipe reader panicked"))),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// True while a process with this pid exists.
@@ -488,7 +514,8 @@ mod sys {
     }
 
     pub fn kill(group: Group) {
-        // SAFETY: the job handle stays open until `release`, which never runs after this.
+        // SAFETY: only the creating call closes the handle, after its own last kill; shutdown
+        // kills only groups still in STATE, and the creating call never closes those.
         unsafe { TerminateJobObject(group.0, KILLED) };
     }
 
@@ -658,5 +685,110 @@ mod tests {
         let pid = child.id() as i32;
         child.wait().unwrap();
         assert_dies(pid);
+    }
+
+    #[test]
+    fn output_returns_once_the_leader_exits_and_kills_its_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pids");
+        let started = Instant::now();
+        // The sleeper inherits the stdout and stderr pipes, so it would hold them open.
+        let out = output(sleeper(&pidfile, false)).unwrap();
+        assert!(out.status.success());
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert_dies(read_pid(&pidfile));
+    }
+
+    const HELPER_DIR: &str = "TITER_PROCESS_SIGNAL_HELPER_DIR";
+
+    /// Runs inside the child process that `an_interrupt_kills_groups_removes_dirs_and_exits`
+    /// starts, and does nothing in a normal test run.
+    #[test]
+    fn signal_helper() {
+        let Some(root) = std::env::var_os(HELPER_DIR) else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let registered = root.join("registered");
+        std::fs::create_dir_all(&registered).unwrap();
+        install_signal_handlers().unwrap();
+        register_dir(&registered);
+        let _ = run(sleeper(&root.join("pids"), true), None, &registered);
+        unreachable!("the interrupt handler exits the process");
+    }
+
+    #[cfg(unix)]
+    fn interrupt(helper: &std::process::Child) {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe { libc::kill(helper.id() as i32, libc::SIGINT) };
+    }
+
+    #[cfg(unix)]
+    fn helper_command() -> Command {
+        Command::new(std::env::current_exe().unwrap())
+    }
+
+    #[cfg(windows)]
+    fn interrupt(helper: &std::process::Child) {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+        // SAFETY: the helper leads its own console process group, so only it and its
+        // descendants receive the event.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, helper.id()) };
+        assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(windows)]
+    fn helper_command() -> Command {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        cmd
+    }
+
+    #[test]
+    fn an_interrupt_kills_groups_removes_dirs_and_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pids");
+        let mut helper = helper_command()
+            .args([
+                "process::tests::signal_helper",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HELPER_DIR, dir.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let sleeper = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            if Instant::now() >= deadline || helper.try_wait().unwrap().is_some() {
+                let _ = helper.kill();
+                panic!("the helper never started its sleeper");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(dir.path().join("registered").exists());
+        interrupt(&helper);
+        let status = loop {
+            if let Some(status) = helper.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = helper.kill();
+                panic!("the helper did not exit after the interrupt");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(130));
+        assert!(!dir.path().join("registered").exists());
+        assert_dies(sleeper);
     }
 }
