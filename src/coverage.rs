@@ -159,23 +159,111 @@ fn parse_coverage_py(text: &str) -> anyhow::Result<Coverage> {
     Ok(coverage)
 }
 
+/// Names whose presence shows that a repo may run a file's code where its coverage does not
+/// count it, by category: code run from source text or code objects, modules loaded by
+/// name, child processes, and other realms or workers.
+const PYTHON_BLIND_TOKENS: &[&str] = &[
+    // Source text and code objects.
+    "exec",
+    "eval",
+    "compile",
+    "getsource",
+    "runpy",
+    "marshal",
+    "FunctionType",
+    "CodeType",
+    "__code__",
+    // Builtins and modules reached by name.
+    "builtins",
+    "__builtins__",
+    "__import__",
+    "importlib",
+    // Child processes.
+    "subprocess",
+    "multiprocessing",
+    "Popen",
+    "popen",
+    "system",
+    "pty",
+    "fork",
+    "forkpty",
+    "spawn",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "posix_spawn",
+    "posix_spawnp",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+];
+
+/// As [`PYTHON_BLIND_TOKENS`], for JavaScript and TypeScript. `constructor` is here because
+/// any function's `constructor` is `Function`.
+const JS_BLIND_TOKENS: &[&str] = &[
+    // Source text.
+    "eval",
+    "Function",
+    "constructor",
+    "_compile",
+    // Modules loaded by name.
+    "require",
+    "createRequire",
+    // Child processes.
+    "child_process",
+    "execa",
+    "exec",
+    "execSync",
+    "execFile",
+    "execFileSync",
+    "spawn",
+    "spawnSync",
+    "fork",
+    // Other realms and workers.
+    "vm",
+    "ShadowRealm",
+    "runScripts",
+    "worker_threads",
+    "Worker",
+    "browser",
+];
+
 /// What, in a file matching one of the globs, shows that the repo may run a file's code
-/// where its coverage does not count it: Python's `exec`, `eval`, or `compile`, or
-/// JavaScript's `eval`, `Function`, `node:vm`, ShadowRealm, jsdom scripts, child processes,
-/// workers, or vitest browser mode. A name matches as a whole word, so a call with space
-/// before its parenthesis, or the name bound to another, counts. Python's names do not match
-/// after a `.`, as in `re.compile`, unless through `builtins`; JavaScript's do, as in
-/// `globalThis.eval`. None when `lang` has no coverage.
-pub fn blind_spots(lang: Lang) -> Option<(&'static str, &'static [&'static str])> {
+/// where its coverage does not count it: any of the language's blind tokens as a whole word,
+/// wherever it appears, or a dynamic `import(`. The match follows no bindings, so a name
+/// that is called, aliased, destructured, passed, reassigned, or only mentioned counts.
+/// None when `lang` has no coverage.
+pub fn blind_spots(lang: Lang) -> Option<(String, &'static [&'static str])> {
+    let word = |tokens: &[&str], ident: &str| {
+        format!("(^|[^{ident}])({})([^{ident}]|$)", tokens.join("|"))
+    };
     match lang {
-        Lang::Python => Some((
-            "(^|[^.[:alnum:]_])(exec|eval|compile)([^[:alnum:]_]|$)|builtins\\.(exec|eval|compile)|__builtins__|runpy",
-            &["*.py"],
-        )),
+        Lang::Python => Some((word(PYTHON_BLIND_TOKENS, "[:alnum:]_"), &["*.py"])),
         Lang::TypeScript | Lang::Tsx => Some((
-            "(^|[^[:alnum:]_$])eval([^[:alnum:]_$]|$)|(^|[^[:alnum:]_$])Function[[:space:]]*\\(|node:vm|['\"]vm['\"]|ShadowRealm|runScripts|child_process|execa|worker_threads|new Worker|browser: *\\{|--browser",
+            format!(
+                "{}|import[[:space:]]*\\(",
+                word(JS_BLIND_TOKENS, "[:alnum:]_$")
+            ),
             &[
-                "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts", "*.json",
+                "*.js",
+                "*.jsx",
+                "*.mjs",
+                "*.cjs",
+                "*.ts",
+                "*.tsx",
+                "*.mts",
+                "*.cts",
+                "*package.json",
             ],
         )),
         Lang::Rust => None,
@@ -696,54 +784,101 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blind_spots_name_code_run_from_source_text_and_not_lookalikes() {
-        let matches = |lang: Lang, line: &str| {
+    fn blind_spots_match_tokens_however_they_are_bound() {
+        let matches = |lang: Lang, code: &str| {
             let (pattern, _) = blind_spots(lang).unwrap();
-            regex::Regex::new(pattern).unwrap().is_match(line)
+            let re = regex::Regex::new(&pattern).unwrap();
+            code.lines().any(|line| re.is_match(line))
         };
-        for line in [
-            "exec(src, ns)",
-            "exec (src, ns)",
-            "run = exec",
-            "getattr(builtins, \"eval\")",
-            "__builtins__[\"exec\"](src)",
-            "    value = eval(expr)",
-            "code = compile(text, name, \"exec\")",
-            "builtins.exec(src)",
-            "import runpy",
-        ] {
-            assert!(matches(Lang::Python, line), "{line}");
+        // (language, variant, code that must count as a blind spot)
+        let table: &[(Lang, &str, &str)] = &[
+            (Lang::Python, "call", "exec(src, ns)"),
+            (Lang::Python, "call", "exec (src, ns)"),
+            (Lang::Python, "alias", "run = exec\nrun(src, ns)"),
+            (Lang::Python, "alias", "from subprocess import run as sh"),
+            (Lang::Python, "destructure", "run, check = exec, eval"),
+            (Lang::Python, "reassign", "f = print\nf = compile"),
+            (
+                Lang::Python,
+                "indirect",
+                "getattr(builtins, \"ex\" + \"ec\")(src)",
+            ),
+            (Lang::Python, "indirect", "vars(__import__(name))[key](src)"),
+            (Lang::Python, "indirect", "importlib.import_module(name)"),
+            (
+                Lang::Python,
+                "indirect",
+                "ns = {}\nfn = types.FunctionType(code, ns)",
+            ),
+            (Lang::Python, "process", "os.system(cmd)"),
+            (Lang::TypeScript, "call", "new Function(src)"),
+            (Lang::TypeScript, "call", "globalThis.eval(src)"),
+            (
+                Lang::TypeScript,
+                "alias",
+                "const F = Function;\nnew F(src);",
+            ),
+            (Lang::TypeScript, "alias", "const run = eval;"),
+            (
+                Lang::TypeScript,
+                "destructure",
+                "const { eval: run } = globalThis;",
+            ),
+            (
+                Lang::TypeScript,
+                "destructure",
+                "const { spawn } = await import(\"node:child_process\");",
+            ),
+            (
+                Lang::TypeScript,
+                "reassign",
+                "let f = Math.max;\nf = globalThis.eval;",
+            ),
+            (
+                Lang::TypeScript,
+                "indirect",
+                "globalThis[\"ev\" + \"al\"]; (() => {}).constructor(src)",
+            ),
+            (Lang::TypeScript, "indirect", "(0, eval)(src)"),
+            (
+                Lang::TypeScript,
+                "indirect",
+                "const m = await import (path);",
+            ),
+            (Lang::TypeScript, "indirect", "const m = require(path);"),
+            (
+                Lang::TypeScript,
+                "realm",
+                "import { runInNewContext } from \"node:vm\";",
+            ),
+            (
+                Lang::TypeScript,
+                "realm",
+                "test: { browser: { enabled: true } }",
+            ),
+        ];
+        for (lang, variant, code) in table {
+            assert!(matches(*lang, code), "{lang:?} {variant}: {code}");
+            if *lang == Lang::TypeScript {
+                assert!(matches(Lang::Tsx, code), "Tsx {variant}: {code}");
+            }
         }
-        for line in [
-            "PATTERN = re.compile(\"x\")",
-            "self.exec(query)",
+        // Lookalikes that only contain a token's letters.
+        for code in [
             "executor(1)",
             "evaluate(x)",
+            "systematic = 1",
+            "forked_from = None",
         ] {
-            assert!(!matches(Lang::Python, line), "{line}");
+            assert!(!matches(Lang::Python, code), "{code}");
         }
-        for line in [
-            "const f = eval(src);",
-            "new Function(src)",
-            "new Function (src)",
-            "Function(\"return 1\")()",
-            "const run = eval;",
-            "eval (src)",
-            "globalThis.eval(src)",
-            "window.eval(src)",
-            "globalThis.Function(\"return 1\")",
-            "import { runInNewContext } from \"node:vm\";",
-            "import { spawn } from \"node:child_process\";",
-            "test: { browser: { enabled: true } }",
-        ] {
-            assert!(matches(Lang::Tsx, line), "{line}");
-        }
-        for line in [
+        for code in [
             "evaluate(x)",
-            "const fn = new FunctionCall()",
-            "let cb: Function;",
+            "const fn = new FunctionCall();",
+            "important(x);",
+            "const requirement = 1;",
         ] {
-            assert!(!matches(Lang::TypeScript, line), "{line}");
+            assert!(!matches(Lang::TypeScript, code), "{code}");
         }
         assert_eq!(blind_spots(Lang::Rust), None);
     }

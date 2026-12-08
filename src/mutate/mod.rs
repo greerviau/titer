@@ -799,7 +799,7 @@ fn unreached(
     candidates: &[usize],
     executed: &BTreeMap<usize, Executed>,
 ) -> Vec<usize> {
-    let mut blind: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut blind: BTreeMap<String, bool> = BTreeMap::new();
     let mut unreached = Vec::new();
     for &i in candidates {
         let (m, job) = &pairs[i];
@@ -816,9 +816,9 @@ fn unreached(
         if !e.never_ran(&m.file, &job.original, offset, m.line, m.end_line) {
             continue;
         }
-        let blind = *blind.entry(pattern).or_insert_with(|| {
+        let blind = *blind.entry(pattern.clone()).or_insert_with(|| {
             let git = &ctx.session.git;
-            git.grep_any(&ctx.session.head_tree, pattern, globs)
+            git.grep_any(&ctx.session.head_tree, &pattern, globs)
                 .unwrap_or(true)
         });
         if !blind {
