@@ -308,7 +308,8 @@ enum Readiness {
 impl Server {
     /// Starts the server process. None when the command cannot run a warm vitest.
     fn spawn(runner: &Runner, worktree: &Path, scratch: &Path) -> Option<Server> {
-        let argv = server_argv(&runner.config.command)?;
+        let (entry, argv) = server_argv(&runner.config.command)?;
+        let package = vitest_package(runner, worktree, entry)?;
         std::fs::create_dir_all(scratch).ok()?;
         let script = scratch.join("titer-vitest-server.mjs");
         std::fs::write(&script, SERVER_SCRIPT).ok()?;
@@ -316,6 +317,7 @@ impl Server {
         let mut cmd = runner.program(worktree, Path::new("node"));
         cmd.arg(&script)
             .arg(&tag)
+            .arg(&package)
             .args(argv)
             .args(run_flags(runner, worktree, true));
         let process = process::Server::start(cmd, scratch).ok()?;
@@ -402,31 +404,61 @@ impl Server {
     }
 }
 
-/// The server's vitest arguments, for a command that is the vitest program itself, or
-/// `node` with vitest's entry script, followed by `run`. None for any other command, such
-/// as a package script or a wrapper like `env` or `npx`, whose own effect on the run the
-/// server could not reproduce.
-fn server_argv(command: &[String]) -> Option<Vec<String>> {
-    let is_vitest = |part: &String| {
-        matches!(
-            Path::new(part).file_name().and_then(|n| n.to_str()),
-            Some("vitest" | "vitest.mjs")
-        )
+/// The command's vitest entry, which is the program itself or `node`'s script, and the
+/// server's vitest arguments, for a command that runs `run`. None for any other command,
+/// such as a package script or a wrapper like `env` or `npx`, whose own effect on the run
+/// the server could not reproduce.
+fn server_argv(command: &[String]) -> Option<(Entry<'_>, Vec<String>)> {
+    let (entry, rest) = match command {
+        [node, script, rest @ ..] if node == "node" => (Entry::Script(script), rest),
+        [program, rest @ ..] => (Entry::Program(program), rest),
+        [] => return None,
     };
-    let at = match command {
-        [first, ..] if is_vitest(first) => 0,
-        [node, script, ..] if node == "node" && is_vitest(script) => 1,
-        _ => return None,
-    };
-    let rest = &command[at + 1..];
     if rest.first().map(String::as_str) != Some("run") {
         return None;
     }
-    Some(
-        std::iter::once("vitest".to_string())
-            .chain(rest.iter().cloned())
-            .collect(),
-    )
+    let argv = std::iter::once("vitest".to_string())
+        .chain(rest.iter().cloned())
+        .collect();
+    Some((entry, argv))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry<'a> {
+    /// The command's program, found like [`Runner::command`] finds it.
+    Program(&'a str),
+    /// The script that `node` runs, relative to the runner's cwd.
+    Script(&'a str),
+}
+
+/// The vitest package dir whose entry script `entry` is, following symlinks such as
+/// `node_modules/.bin/vitest`. None for anything else, such as a wrapper script that is
+/// itself named `vitest`, so that its own setup still runs.
+fn vitest_package(runner: &Runner, worktree: &Path, entry: Entry) -> Option<PathBuf> {
+    let cwd = runner.cwd_in(worktree);
+    let path = match entry {
+        Entry::Script(script) => cwd.join(script),
+        Entry::Program(program) if program.contains('/') => cwd.join(program),
+        Entry::Program(program) => {
+            let path = runner
+                .config
+                .env
+                .get("PATH")
+                .cloned()
+                .or_else(|| std::env::var("PATH").ok())?;
+            std::env::split_paths(&path)
+                .map(|dir| cwd.join(dir).join(program))
+                .find(|p| p.is_file())?
+        }
+    };
+    let real = path.canonicalize().ok()?;
+    if real.file_name()? != "vitest.mjs" {
+        return None;
+    }
+    let package = real.parent()?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    (manifest["name"] == "vitest").then(|| package.to_path_buf())
 }
 
 /// Flags that keep vitest's on-disk caches out of the `node_modules` that the worktree links
@@ -674,37 +706,32 @@ mod tests {
 
     #[test]
     fn the_server_takes_the_arguments_after_vitest_run() {
-        let argv = |c: &[&str]| server_argv(&c.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let argv = |c: &[&str]| {
+            let c: Vec<String> = c.iter().map(|s| s.to_string()).collect();
+            server_argv(&c).map(|(entry, argv)| (format!("{entry:?}"), argv))
+        };
         assert_eq!(
             argv(&["node_modules/.bin/vitest", "run", "--config", "v.ts"]),
-            Some(vec![
-                "vitest".into(),
-                "run".into(),
-                "--config".into(),
-                "v.ts".into()
-            ])
-        );
-        assert_eq!(argv(&["npx", "--no-install", "vitest", "run"]), None);
-        assert_eq!(
-            argv(&["env", "FROM_COMMAND=yes", "node_modules/.bin/vitest", "run"]),
-            None
-        );
-        assert_eq!(
-            argv(&[
-                "node",
-                "--expose-gc",
-                "node_modules/vitest/vitest.mjs",
-                "run"
-            ]),
-            None
+            Some((
+                "Program(\"node_modules/.bin/vitest\")".into(),
+                vec![
+                    "vitest".into(),
+                    "run".into(),
+                    "--config".into(),
+                    "v.ts".into()
+                ]
+            ))
         );
         assert_eq!(
             argv(&["node", "node_modules/vitest/vitest.mjs", "run"]),
-            Some(vec!["vitest".into(), "run".into()])
+            Some((
+                "Script(\"node_modules/vitest/vitest.mjs\")".into(),
+                vec!["vitest".into(), "run".into()]
+            ))
         );
-        assert_eq!(argv(&["npm", "test", "--"]), None);
         assert_eq!(argv(&["vitest", "watch"]), None);
         assert_eq!(argv(&["vitest"]), None);
+        assert_eq!(argv(&["node", "--expose-gc", "vitest.mjs", "run"]), None);
     }
 
     #[test]

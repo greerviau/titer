@@ -1,7 +1,8 @@
 // titer's warm vitest: one vitest instance, created through vitest's own node API from the
 // repo's command-line arguments, that runs one selection per request line on stdin.
 //
-// argv: TAG VITEST_ARGS...  (VITEST_ARGS start with "vitest", as parseCLI expects)
+// argv: TAG VITEST_PACKAGE_DIR VITEST_ARGS...  (VITEST_ARGS start with "vitest", as parseCLI
+// expects). vitest loads from the package dir, the install that the repo's command runs.
 // Request: {"filters": [...], "output": "/abs/report.json", "invalidate": ["/abs/file", ...]}
 // Each reply is one stdout line that starts with TAG and holds JSON. The first reply is
 // {"ready": true, "deps": [config files]} or {"ready": false, "reason": "..."}; each request gets
@@ -12,7 +13,7 @@ import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const [tag, ...argv] = process.argv.slice(2);
+const [tag, packageDir, ...argv] = process.argv.slice(2);
 const reply = (value) => process.stdout.write(`${tag}${JSON.stringify(value)}\n`);
 
 let log = "";
@@ -31,7 +32,7 @@ function unsupported(reason) {
 
 let api;
 try {
-  const entry = createRequire(join(process.cwd(), "noop.js")).resolve("vitest/node");
+  const entry = createRequire(join(packageDir, "package.json")).resolve("vitest/node");
   api = await import(pathToFileURL(entry).href);
 } catch (error) {
   unsupported(`cannot load vitest/node: ${error?.message ?? error}`);

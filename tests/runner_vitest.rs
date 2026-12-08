@@ -716,3 +716,48 @@ fn a_changed_filter_in_the_command_holds_for_every_warm_run() {
         );
     }
 }
+
+#[test]
+fn a_wrapper_script_named_vitest_keeps_what_it_sets() {
+    let repo = fixture();
+    repo.write(
+        "web/tools/vitest",
+        &format!(
+            "#!/bin/sh\nexport FROM_COMMAND=yes\nexec {} \"$@\"\n",
+            fixture_node_modules().join(".bin/vitest").display()
+        ),
+    )
+    .write(
+        "web/src/env.test.ts",
+        "import { it, expect } from \"vitest\";\n\nit(\"sees the wrapper\", () => {\n  expect(process.env.FROM_COMMAND).toBe(\"yes\");\n});\n",
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        repo.path().join("web/tools/vitest"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let toml =
+        "[[runner]]\nkind = \"vitest\"\ncwd = \"web\"\ncommand = [\"tools/vitest\", \"run\"]\n";
+    let runner = Runner::new(Config::parse(toml).unwrap().runners.remove(0));
+    let cases = vec![case(
+        &runner,
+        "web/src/env.test.ts",
+        &[],
+        "sees the wrapper",
+        3,
+    )];
+    let mut warm = Warm::default();
+
+    let fresh = run(&repo, &runner, Selection::Tests(&cases), true);
+    let first = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+    let second = run_warm(&repo, &runner, &mut warm, Selection::Tests(&cases), None);
+
+    assert_eq!(statuses(&fresh, &cases), [CaseResult::Passed], "{fresh:?}");
+    assert_eq!(statuses(&first, &cases), [CaseResult::Passed], "{first:?}");
+    assert_eq!(
+        statuses(&second, &cases),
+        [CaseResult::Passed],
+        "{second:?}"
+    );
+}

@@ -489,7 +489,6 @@ fn run_job(
     (result, true)
 }
 
-/// Where a worktree's runs write their output.
 fn scratch(ctx: &Context, worktree: &Worktree) -> PathBuf {
     let name = worktree
         .path
