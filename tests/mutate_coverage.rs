@@ -325,3 +325,91 @@ fn a_survivor_on_a_line_coverage_shows_ran_needs_no_sentinel_run() {
     assert_eq!(sentinels_with, 0, "{with:#}");
     assert!(sentinels_without > 0, "{without:#}");
 }
+
+/// A test that runs app.py's text through exec and catches every SystemExit, checking only
+/// an integer code, so it swallows a sentinel that raises before `raise SystemExit(2)`.
+fn raising_repo(python: &str) -> Fixture {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!("[[runner]]\nkind = \"pytest\"\ncommand = [\"{python}\", \"-m\", \"pytest\"]\n"),
+    )
+    .write("app.py", "def f():\n    raise SystemExit(1)\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.py", "def f():\n    raise SystemExit(2)\n").write(
+        "test_app.py",
+        "import pathlib\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(pathlib.Path(app.__file__).read_text(), ns)\n    try:\n        ns[\"f\"]()\n    except SystemExit as e:\n        if isinstance(e.code, int):\n            assert e.code == 2\n",
+    );
+    repo
+}
+
+#[test]
+fn a_sentinel_before_a_statement_that_starts_like_it_still_marks_its_run() {
+    let without = check(&raising_repo(&fixture_python()));
+
+    let report = check(&raising_repo(&fixture_python_with_coverage()));
+
+    let outcome = |report: &Value| -> Vec<(String, String)> {
+        let mut got: Vec<(String, String)> = report["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["operator"].as_str().unwrap().to_string(),
+                    m["outcome"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        got.sort();
+        got
+    };
+    assert!(
+        outcome(&report).contains(&("increment_int".to_string(), "killed".to_string())),
+        "{report:#}"
+    );
+    assert_eq!(outcome(&report), outcome(&without), "{report:#}");
+}
+
+#[test]
+fn with_vitest_coverage_javascript_mutants_no_changed_test_runs_start_no_process() {
+    let repo = Fixture::new();
+    repo.write(".gitignore", "node_modules\n")
+        .write(
+            "titer.toml",
+            "[[runner]]\nkind = \"vitest\"\ncommand = [\"npx\", \"--no-install\", \"vitest\", \"run\"]\n",
+        )
+        .write("package.json", "{\n  \"type\": \"module\"\n}\n")
+        .write("app.js", "export function double(x) {\n  return x;\n}\n");
+    std::os::unix::fs::symlink(
+        fixture_node_modules_with_coverage(),
+        repo.path().join("node_modules"),
+    )
+    .unwrap();
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write(
+        "app.js",
+        "export function double(x) {\n  return x * 2;\n}\n\nexport function never(x) {\n  return x - 7;\n}\n",
+    )
+    .write(
+        "app.test.js",
+        "import { it, expect } from \"vitest\";\nimport { double } from \"./app.js\";\n\nit(\"doubles\", () => {\n  expect(double(2)).toBe(4);\n});\n",
+    );
+
+    let report = check(&repo);
+
+    let never = on_line(&report, 6);
+    assert!(!never.is_empty(), "{report:#}");
+    assert!(
+        never
+            .iter()
+            .all(|o| *o == ("not_executed".to_string(), false)),
+        "{report:#}"
+    );
+    assert!(
+        on_line(&report, 2).iter().all(|o| o.0 == "killed"),
+        "{report:#}"
+    );
+}
