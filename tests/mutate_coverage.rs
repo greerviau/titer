@@ -361,8 +361,8 @@ fn exec_of_a_module_that_defines_its_own_open_still_kills() {
 }
 
 /// A test that runs `f`'s source alone, from `inspect.getsource`, in a fresh namespace, and
-/// catches NameError.
-fn getsource_repo(python: &str) -> Fixture {
+/// catches NameError. `exec` is how the test spells the call.
+fn getsource_repo(python: &str, exec: &str) -> Fixture {
     let repo = Fixture::new();
     repo.write(
         "titer.toml",
@@ -373,21 +373,29 @@ fn getsource_repo(python: &str) -> Fixture {
     repo.git(&["checkout", "-q", "-b", "fix"]);
     repo.write("app.py", "def f(x):\n    return x * 2\n").write(
         "test_app.py",
-        "import inspect\n\nimport app\n\n\ndef test_f():\n    ns = {}\n    exec(inspect.getsource(app.f), ns)\n    try:\n        assert ns[\"f\"](3) == 6\n    except NameError:\n        pass\n",
+        &format!(
+            "import inspect\n\nimport app\n\n\ndef test_f():\n    ns = {{}}\n    {exec}(inspect.getsource(app.f), ns)\n    try:\n        assert ns[\"f\"](3) == 6\n    except NameError:\n        pass\n"
+        ),
     );
     repo
 }
 
 #[test]
 fn exec_of_a_function_source_in_a_fresh_namespace_still_kills() {
-    let without = check(&getsource_repo(&fixture_python()));
+    // Python allows space before the call's parenthesis, and a name bound to exec.
+    for exec in ["exec", "exec ", "run = exec\n    run"] {
+        let without = check(&getsource_repo(&fixture_python(), exec));
 
-    let report = check(&getsource_repo(&fixture_python_with_coverage()));
+        let report = check(&getsource_repo(&fixture_python_with_coverage(), exec));
 
-    let killed = on_line(&report, 2);
-    assert_eq!(killed.len(), 3, "{report:#}");
-    assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
-    assert_eq!(killed, on_line(&without, 2), "{report:#}");
+        let killed = on_line(&report, 2);
+        assert_eq!(killed.len(), 3, "{exec:?}: {report:#}");
+        assert!(
+            killed.iter().all(|o| o.0 == "killed"),
+            "{exec:?}: {report:#}"
+        );
+        assert_eq!(killed, on_line(&without, 2), "{exec:?}: {report:#}");
+    }
 }
 
 /// A test that runs app.py's text through exec while an audit hook denies frame

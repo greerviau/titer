@@ -161,16 +161,18 @@ fn parse_coverage_py(text: &str) -> anyhow::Result<Coverage> {
 
 /// What, in a file matching one of the globs, shows that the repo may run a file's code
 /// where its coverage does not count it: Python's `exec`, `eval`, or `compile`, or
-/// JavaScript's `eval`, `new Function`, `node:vm`, ShadowRealm, jsdom scripts, child
-/// processes, workers, or vitest browser mode. None when `lang` has no coverage.
+/// JavaScript's `eval`, `Function`, `node:vm`, ShadowRealm, jsdom scripts, child processes,
+/// workers, or vitest browser mode. The names match as whole words anywhere but after a
+/// `.`, so a call with space before its parenthesis, or the name bound to another, counts.
+/// None when `lang` has no coverage.
 pub fn blind_spots(lang: Lang) -> Option<(&'static str, &'static [&'static str])> {
     match lang {
         Lang::Python => Some((
-            "(^|[^.[:alnum:]_])(exec|eval|compile)\\(|builtins\\.(exec|eval|compile)|runpy",
+            "(^|[^.[:alnum:]_])(exec|eval|compile)([^[:alnum:]_]|$)|builtins\\.(exec|eval|compile)|runpy",
             &["*.py"],
         )),
         Lang::TypeScript | Lang::Tsx => Some((
-            "(^|[^.[:alnum:]_$])eval\\(|new Function *\\(|node:vm|['\"]vm['\"]|ShadowRealm|runScripts|child_process|execa|worker_threads|new Worker|browser: *\\{|--browser",
+            "(^|[^.[:alnum:]_$])eval([^[:alnum:]_$]|$)|(^|[^.[:alnum:]_$])Function[[:space:]]*\\(|node:vm|['\"]vm['\"]|ShadowRealm|runScripts|child_process|execa|worker_threads|new Worker|browser: *\\{|--browser",
             &[
                 "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts", "*.json",
             ],
@@ -700,6 +702,9 @@ mod tests {
         };
         for line in [
             "exec(src, ns)",
+            "exec (src, ns)",
+            "run = exec",
+            "getattr(builtins, \"eval\")",
             "    value = eval(expr)",
             "code = compile(text, name, \"exec\")",
             "builtins.exec(src)",
@@ -711,12 +716,17 @@ mod tests {
             "PATTERN = re.compile(\"x\")",
             "self.exec(query)",
             "executor(1)",
+            "evaluate(x)",
         ] {
             assert!(!matches(Lang::Python, line), "{line}");
         }
         for line in [
             "const f = eval(src);",
             "new Function(src)",
+            "new Function (src)",
+            "Function(\"return 1\")()",
+            "const run = eval;",
+            "eval (src)",
             "import { runInNewContext } from \"node:vm\";",
             "import { spawn } from \"node:child_process\";",
             "test: { browser: { enabled: true } }",
@@ -727,6 +737,7 @@ mod tests {
             "obj.eval(x)",
             "evaluate(x)",
             "const fn = new FunctionCall()",
+            "let cb: Function;",
         ] {
             assert!(!matches(Lang::TypeScript, line), "{line}");
         }
