@@ -287,8 +287,19 @@ static TYPED: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// What pytest prints between an exception and the one raised while it was handled.
+const CHAINS: [&str; 2] = [
+    "During handling of the above exception, another exception occurred:",
+    "The above exception was the direct cause of the following exception:",
+];
+
+/// The failure that pytest reports in `text`. Of a chain of exceptions, only the last one
+/// failed the test.
 fn failure_from(message: &str, text: &str) -> Failure {
-    let lines: Vec<&str> = text.lines().collect();
+    let mut lines: Vec<&str> = text.lines().collect();
+    if let Some(i) = lines.iter().rposition(|l| CHAINS.contains(&l.trim())) {
+        lines.drain(..=i);
+    }
     let e_lines: Vec<&str> = lines
         .iter()
         .filter_map(|l| l.strip_prefix("E ").map(str::trim))
