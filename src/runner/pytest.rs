@@ -1,9 +1,11 @@
 //! pytest: select by node id, parse `--junitxml`.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Instant;
 
 use regex::Regex;
+use serde::Deserialize;
 
 use crate::xml;
 
@@ -22,7 +24,21 @@ pub fn node_id(rel: &str, suite: &[String], name: &str) -> String {
     id
 }
 
+/// A plugin that writes each result to a file when its test has finished. It loads into
+/// pytest through `-p`.
+const STREAM: &str = include_str!("pytest_stream.py");
+
 pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
+    run_with(runner, req, false)
+}
+
+/// Runs the selection and keeps the results of the tests that finished when the run reaches
+/// its timeout.
+pub fn run_keeping_finished(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
+    run_with(runner, req, true)
+}
+
+fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Result<TestRun> {
     let mut selectors: Vec<String> = match req.selection {
         Selection::Tests(cases) => cases.iter().map(|c| c.id.clone()).collect(),
         Selection::Files(files) => files
@@ -51,18 +67,46 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
         if req.fail_fast {
             args.push("-x".to_string());
         }
+        let plugin = format!("titer_stream_{}", unique());
+        let plugin_dir = req.scratch.join(&plugin);
+        if stream {
+            std::fs::create_dir_all(&plugin_dir)?;
+            let was_set = match runner.inherited_python_path() {
+                Some(_) => "True",
+                None => "False",
+            };
+            let source = format!("PYTHONPATH_WAS_SET = {was_set}\n{STREAM}");
+            std::fs::write(plugin_dir.join(format!("{plugin}.py")), source)?;
+            args.extend(["-p".to_string(), plugin.clone()]);
+        }
         args.extend(selectors.iter().cloned());
-        let cmd = runner.command(req.worktree, &args);
+        let mut cmd = runner.command(req.worktree, &args);
+        if stream {
+            cmd.env("PYTHONPATH", runner.python_path(&plugin_dir));
+        }
         let out = runner.exec(cmd, req, started.elapsed())?;
         let spent = started.elapsed();
         let xml = std::fs::read_to_string(&junit).unwrap_or_default();
         let _ = std::fs::remove_file(&junit);
-        let parsed = parse_junit(&xml);
+        let streamed =
+            std::fs::read_to_string(plugin_dir.join("results.jsonl")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&plugin_dir);
+        let parsed = if out.timed_out && !streamed.is_empty() {
+            parse_stream(&streamed)
+        } else {
+            parse_junit(&xml)
+        };
         file_errors.extend(parsed.file_errors.iter().cloned());
 
         // pytest aborts the whole run when a selected node id is missing or its file fails to
         // import. Drop those selectors and run the rest again.
         let text = format!("{}\n{}", out.stdout, out.stderr);
+        // The command may ignore PYTHONPATH, as `python -I` does.
+        if stream && text.contains(&format!("Error importing plugin \"{plugin}\"")) {
+            stream = false;
+            attempt -= 1;
+            continue;
+        }
         let bad = unresolved_selectors(&text, &selectors);
         if out.exit_code == Some(4) && !bad.is_empty() && attempt <= selectors.len() {
             selectors.retain(|s| !bad.contains(s));
@@ -162,12 +206,49 @@ struct Parsed {
     file_errors: Vec<FileError>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Deserialize)]
 struct Case {
     classname: String,
     name: String,
     file: String,
+    /// The result element of a test that did not pass: its tag, message, and text.
     result: Option<(String, String, String)>,
+}
+
+/// The lines that [`STREAM`] wrote. A line that was cut off while it was written is left out,
+/// and so is a test that has not failed but has parameters that did not finish.
+fn parse_stream(lines: &str) -> Parsed {
+    let mut unfinished: HashSet<(String, String)> = HashSet::new();
+    let mut finished: Vec<Case> = Vec::new();
+    for case in lines
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Case>(l).ok())
+    {
+        let key = (case.classname.clone(), case.name.clone());
+        if matches!(&case.result, Some((tag, _, _)) if tag == "pending") {
+            unfinished.insert(key);
+        } else {
+            unfinished.remove(&key);
+            finished.push(case);
+        }
+    }
+    let cut_off: HashSet<(&str, &str)> = unfinished
+        .iter()
+        .map(|(class, name)| (class.as_str(), without_params(name)))
+        .collect();
+    let mut parsed = Parsed::default();
+    for case in finished {
+        let test = (case.classname.as_str(), without_params(&case.name));
+        let failed = matches!(&case.result, Some((tag, _, _)) if tag != "skipped");
+        if failed || !cut_off.contains(&test) {
+            finish(case, &mut parsed);
+        }
+    }
+    parsed
+}
+
+fn without_params(name: &str) -> &str {
+    name.split_once('[').map_or(name, |(test, _)| test)
 }
 
 fn parse_junit(xml: &str) -> Parsed {
@@ -251,10 +332,7 @@ fn finish(case: Case, parsed: &mut Parsed) {
         Some((tag, _, _)) if tag == "skipped" => Status::Skipped,
         Some((_, message, text)) => Status::Failed(failure_from(message, text)),
     };
-    let name = match case.name.find('[') {
-        Some(i) => case.name[..i].to_string(),
-        None => case.name.clone(),
-    };
+    let name = without_params(&case.name).to_string();
     parsed.outcomes.push(TestOutcome {
         id: None,
         suite: suite_from(&case.classname, &file),

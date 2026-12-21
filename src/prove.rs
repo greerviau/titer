@@ -200,7 +200,8 @@ pub fn prove(
                         result.verdict = Some(*verdict);
                         result.message = (!message.is_empty()).then(|| message.clone());
                     } else if let Some(run) = &base_run {
-                        let (verdict, failure) = classify_base(run, case, &runner.config.cwd);
+                        let (verdict, failure) =
+                            classify_base(run, &head.run, case, &runner.config.cwd);
                         result.verdict = Some(verdict);
                         if let Some(f) = failure {
                             result.exception_type = f.exception_type;
@@ -231,8 +232,18 @@ fn run_base(
     mut selected: Vec<TestCase>,
     base: &Worktree,
     settled: &mut [Option<(Verdict, String)>],
-) -> anyhow::Result<TestRun> {
+) -> anyhow::Result<BaseRun> {
     let timeout = head.run.duration * 3 + Duration::from_secs(10);
+    let run_tests = |tests: &[TestCase]| {
+        runner.run_keeping_finished(&RunRequest {
+            worktree: &base.path,
+            selection: Selection::Tests(tests),
+            fail_fast: false,
+            timeout: Some(timeout),
+            deadline: crate::deadline::Deadline::NONE,
+            scratch: &session.run_dir.join("logs"),
+        })
+    };
     // The files whose test code base has from head, with what is left of head's text.
     let mut files: Vec<(&str, String)> = Vec::new();
     if runner.config.kind == RunnerKind::Cargo {
@@ -250,36 +261,39 @@ fn run_base(
     // the tests that passed in another run.
     let mut passed: BTreeSet<String> = BTreeSet::new();
     let mut early: BTreeSet<String> = BTreeSet::new();
+    // Whether a run with a stub timed out.
+    let mut timed_out = false;
     let mut settle = |case: &TestCase, verdict: Verdict, message: &str| {
         if let Some(i) = head.cases.iter().position(|c| c == case) {
             settled[i] = Some((verdict, message.to_string()));
         }
     };
     loop {
-        let run = runner.run(&RunRequest {
-            worktree: &base.path,
-            selection: Selection::Tests(&selected),
-            fail_fast: false,
-            timeout: Some(timeout),
-            deadline: crate::deadline::Deadline::NONE,
-            scratch: &session.run_dir.join("logs"),
-        })?;
+        let run = run_tests(&selected)?;
         if run.compile_errors.is_empty() {
+            let cwd = &runner.config.cwd;
             if !stubbed {
-                return Ok(run);
+                return explain_failures(run, &selected, &head.run, cwd, run_tests);
             }
             // A test that reached a stub stopped there, and can leave a state behind that
             // makes another test fail, or pass when it expects a panic. So the others run
             // again without it, until no test reaches one.
-            let result = |case: &TestCase| run.result_for(case, &runner.config.cwd);
+            let result = |case: &TestCase| finished(&run, case, &head.run, cwd);
             let reached = selected
                 .iter()
                 .any(|c| matches!(result(c), CaseResult::Failed(f) if is_stub(&f)));
+            let mut failed = false;
             selected.retain(|case| {
                 match result(case) {
                     // Without the poison, each test of a shared fixture would take a run.
                     CaseResult::Failed(f) if is_stub(&f) || (reached && is_poison(&f)) => {
                         settle(case, Verdict::MissingSymbol, &f.message);
+                        return false;
+                    }
+                    CaseResult::NotRun if run.timed_out => {
+                        if !passed.contains(&case.id) {
+                            settle(case, Verdict::Timeout, TIMED_OUT);
+                        }
                         return false;
                     }
                     CaseResult::Passed if reached => {
@@ -298,20 +312,24 @@ fn run_base(
                         settle(case, Verdict::NoResult, &message);
                         return false;
                     }
-                    CaseResult::Failed(_) | CaseResult::NotRun => {}
+                    CaseResult::Failed(_) | CaseResult::NotRun => failed = true,
                     CaseResult::Skipped => {}
                 }
                 true
             });
-            // A run that timed out would only time out again.
-            let again = reached && !run.timed_out;
+            // A run that timed out does not say why a test failed, and one more run without the
+            // tests that did not finish can.
+            let again = match run.timed_out {
+                true => (reached || failed) && !std::mem::replace(&mut timed_out, true),
+                false => reached,
+            };
             if !again || selected.is_empty() {
                 if run.timed_out {
                     for case in selected.iter().filter(|c| !passed.contains(&c.id)) {
                         settle(case, Verdict::Timeout, TIMED_OUT);
                     }
                 }
-                return Ok(run);
+                return Ok(BaseRun { run, rerun: None });
             }
             continue;
         }
@@ -328,7 +346,7 @@ fn run_base(
             let Some((blame, without)) =
                 removal(session, &files, file, &errors, &compiled, rust_source)?
             else {
-                return Ok(run);
+                return Ok(BaseRun { run, rerun: None });
             };
             for test in &blame.tests {
                 selected.retain(|c| {
@@ -375,14 +393,14 @@ fn run_base(
                 if loses_acting_code(&compiled, &without, rust_source)
                     || uncovers_used_name(session, &files, file, (&compiled, &without))?
                 {
-                    return Ok(run);
+                    return Ok(BaseRun { run, rerun: None });
                 }
                 base.write(file, without.as_bytes())?;
             }
             files.retain(|(file, _)| !stuck.iter().any(|(s, _)| s == file));
         }
         if selected.is_empty() || (!removed && stuck.is_empty()) {
-            return Ok(run);
+            return Ok(BaseRun { run, rerun: None });
         }
     }
 }
@@ -396,6 +414,63 @@ fn is_stub(failure: &Failure) -> bool {
 /// Whether a test failed on a lock or a `LazyLock` that a panic poisoned.
 fn is_poison(failure: &Failure) -> bool {
     failure.message.contains("oison")
+}
+
+/// The base run, and a second run that says why tests failed in a run that timed out.
+struct BaseRun {
+    run: TestRun,
+    rerun: Option<TestRun>,
+}
+
+impl BaseRun {
+    fn result_for(&self, case: &TestCase, head: &TestRun, cwd: &str) -> CaseResult {
+        let result = finished(&self.run, case, head, cwd);
+        if unexplained(&result)
+            && let Some(rerun) = &self.rerun
+            && let CaseResult::Failed(failure) = rerun.result_for(case, cwd)
+        {
+            return CaseResult::Failed(failure);
+        }
+        result
+    }
+}
+
+/// The result of `case` in `run`. A run that timed out may have cut a parametrized test off
+/// between two of its parameters, so there it passes only with as many as on head. For
+/// pytest and vitest, `run` already leaves out a test with parameters that did not finish.
+fn finished(run: &TestRun, case: &TestCase, head: &TestRun, cwd: &str) -> CaseResult {
+    let result = run.result_for(case, cwd);
+    let cut_off = run.timed_out
+        && !matches!(result, CaseResult::Failed(_))
+        && run.outcomes_for(case, cwd).len() < head.outcomes_for(case, cwd).len();
+    if cut_off { CaseResult::NotRun } else { result }
+}
+
+fn unexplained(result: &CaseResult) -> bool {
+    matches!(result, CaseResult::Failed(f) if f.message.is_empty())
+}
+
+/// unittest and libtest say why a test failed only after the last one, so a run that timed
+/// out never says it. This runs the tests that finished once more, under the same timeout.
+/// The ones that passed run too, since a later test can depend on what they leave behind.
+fn explain_failures(
+    run: TestRun,
+    selected: &[TestCase],
+    head: &TestRun,
+    cwd: &str,
+    run_tests: impl Fn(&[TestCase]) -> anyhow::Result<TestRun>,
+) -> anyhow::Result<BaseRun> {
+    let results = selected.iter().map(|c| (c, finished(&run, c, head, cwd)));
+    let (tests, results): (Vec<TestCase>, Vec<CaseResult>) = results
+        .filter(|(_, result)| !matches!(result, CaseResult::NotRun))
+        .map(|(case, result)| (case.clone(), result))
+        .unzip();
+    let rerun = if run.timed_out && results.iter().any(unexplained) {
+        Some(run_tests(&tests)?)
+    } else {
+        None
+    };
+    Ok(BaseRun { run, rerun })
 }
 
 /// The errors that fall in test code of `file`, whose base copy is `compiled`. Removing
@@ -731,8 +806,14 @@ fn static_verdicts(
     Ok(out)
 }
 
-fn classify_base(run: &TestRun, case: &TestCase, cwd: &str) -> (Verdict, Option<Failure>) {
-    match run.result_for(case, cwd) {
+fn classify_base(
+    base: &BaseRun,
+    head: &TestRun,
+    case: &TestCase,
+    cwd: &str,
+) -> (Verdict, Option<Failure>) {
+    let run = &base.run;
+    match base.result_for(case, head, cwd) {
         CaseResult::Passed => (Verdict::PassesOnBase, None),
         CaseResult::Skipped => (Verdict::Skipped, None),
         CaseResult::NotRun if run.timed_out => (
@@ -754,6 +835,20 @@ fn classify_base(run: &TestRun, case: &TestCase, cwd: &str) -> (Verdict, Option<
                     .unwrap_or_else(|| "the selection executed no test on base".to_string()),
             }),
         ),
+        // The reason can be a name that only head has, which is not proof.
+        CaseResult::Failed(f)
+            if run.timed_out && f.kind == FailureKind::Exception && f.message.is_empty() =>
+        {
+            let message =
+                "the test failed on base, but the base run timed out before the runner said why";
+            (
+                Verdict::Timeout,
+                Some(Failure {
+                    message: message.to_string(),
+                    ..f
+                }),
+            )
+        }
         CaseResult::Failed(f) => (classify_failure(&f), Some(f)),
     }
 }
@@ -797,6 +892,7 @@ pub fn classify_failure(failure: &Failure) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::{Status, TestOutcome};
 
     fn failure(kind: FailureKind, ty: Option<&str>, message: &str) -> Failure {
         Failure {
@@ -804,6 +900,49 @@ mod tests {
             exception_type: ty.map(str::to_string),
             message: message.to_string(),
         }
+    }
+
+    #[test]
+    fn a_failure_that_a_stopped_run_does_not_explain_is_not_proof() {
+        let case = TestCase {
+            runner: "py".to_string(),
+            file: "test_app.py".to_string(),
+            line: 1,
+            end_line: 2,
+            suite: Vec::new(),
+            name: "test_new".to_string(),
+            id: "test_app.test_new".to_string(),
+            skip: false,
+        };
+        let run = |message: &str| TestRun {
+            outcomes: vec![TestOutcome {
+                id: Some(case.id.clone()),
+                file: String::new(),
+                suite: Vec::new(),
+                name: case.name.clone(),
+                line: None,
+                status: Status::Failed(failure(FailureKind::Exception, None, message)),
+            }],
+            file_errors: Vec::new(),
+            timed_out: true,
+            past_deadline: false,
+            duration: Duration::ZERO,
+            max_rss_bytes: 0,
+            runner_error: None,
+            compile_errors: Vec::new(),
+            incomplete: false,
+        };
+        let verdict = |rerun: Option<TestRun>| {
+            let base = BaseRun {
+                run: run(""),
+                rerun,
+            };
+            classify_base(&base, &run(""), &case, ".").0
+        };
+
+        assert_eq!(verdict(None), Verdict::Timeout);
+        assert_eq!(verdict(Some(run(""))), Verdict::Timeout);
+        assert_eq!(verdict(Some(run("boom"))), Verdict::Exception);
     }
 
     #[test]
