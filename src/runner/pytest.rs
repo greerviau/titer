@@ -136,7 +136,12 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
             }
         }
         // Exit code 5 is a run that found no tests.
-        let runner_error = (parsed.outcomes.is_empty()
+        let skipped_all = parsed.outcomes.iter().all(|o| o.status == Status::Skipped);
+        let no_results = match &parsed.internal_error {
+            Some(_) => skipped_all,
+            None => parsed.outcomes.is_empty(),
+        };
+        let runner_error = (no_results
             && file_errors.is_empty()
             && !out.timed_out
             && bad.is_empty()
@@ -168,7 +173,10 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
                 });
             }
         }
-        file_errors.extend(parsed.internal_error);
+        file_errors.extend(parsed.internal_error.or_else(|| {
+            // A hook that fails before the session starts leaves no junit file.
+            runner_error.as_ref().and_then(|_| printed_error(&text))
+        }));
         return Ok(TestRun {
             outcomes: parsed.outcomes,
             file_errors,
@@ -187,6 +195,29 @@ fn unique() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The internal error that pytest printed in `text`.
+fn printed_error(text: &str) -> Option<FileError> {
+    let lines = text.lines();
+    let traceback: Vec<&str> = lines
+        .filter_map(|l| l.strip_prefix("INTERNALERROR> "))
+        .collect();
+    (!traceback.is_empty()).then(|| internal_error(&traceback.join("\n")))
+}
+
+/// An error in pytest itself or in a hook, from its Python traceback, which ends with the
+/// exception.
+fn internal_error(traceback: &str) -> FileError {
+    let error = traceback
+        .lines()
+        .rfind(|l| TYPED.is_match(l))
+        .or_else(|| traceback.lines().rfind(|l| !l.trim().is_empty()))
+        .unwrap_or("internal error");
+    FileError {
+        file: "pytest::internal".to_string(),
+        failure: failure_from(error, ""),
+    }
 }
 
 static UNRESOLVED: LazyLock<Regex> = LazyLock::new(|| {
@@ -519,10 +550,7 @@ fn finish(case: Case, file: String, suite: Vec<String>, parsed: &mut Parsed) {
         && tag == "error"
         && message == "internal error"
     {
-        parsed.internal_error = Some(FileError {
-            file: "pytest::internal".to_string(),
-            failure: failure_from(message, text),
-        });
+        parsed.internal_error = Some(internal_error(text));
         return;
     }
     if case.classname.is_empty()

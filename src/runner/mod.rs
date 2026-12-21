@@ -109,7 +109,7 @@ pub struct TestRun {
     pub duration: Duration,
     pub max_rss_bytes: u64,
     /// Set when the runner itself failed, for example on a usage error, and gave no results
-    /// for some or all of the selection. `file_errors` can hold the same failure.
+    /// for some or all of the selection. After a failed setup, `file_errors` has it too.
     pub runner_error: Option<String>,
     /// Compile errors that stopped the build. A run with compile errors executed nothing
     /// they affect, so they are never a test failure.
@@ -133,6 +133,16 @@ impl TestRun {
         self.runner_error
             .as_deref()
             .filter(|_| self.outcomes.is_empty() && !self.timed_out)
+    }
+
+    /// Whether code that runs before the tests stopped the run before any test ran, such as a
+    /// `conftest.py` or a global setup that raised. `file_errors` then holds that failure, but
+    /// it says nothing about the tests.
+    pub fn setup_failed(&self) -> bool {
+        self.runner_error.is_some()
+            && self.executed() == 0
+            && !self.timed_out
+            && !self.file_errors.is_empty()
     }
 
     pub fn first_failure(&self) -> Option<(&TestOutcome, &Failure)> {

@@ -855,6 +855,9 @@ pub fn budget_order<T>(items: Vec<T>, key: impl Fn(&T) -> (String, u32)) -> Vec<
     }
 }
 
+/// The message of the canary's error.
+pub const CANARY: &str = "titer canary";
+
 /// The canary: a raise or throw at the top of a module. Rust runs no code when a module
 /// loads, and a Go marker write would need an `os` import that can clash with the file's
 /// own, so their canary is a compile error at the end of the file instead: it fails the
@@ -871,7 +874,7 @@ pub fn canary(lang: Lang, source: &str, marker: &Path) -> String {
             // `from __future__` imports must come first, or the module does not compile.
             let at = python_after_future_imports(source);
             format!(
-                "{}open({marker}, \"w\").close()\nraise RuntimeError(\"titer canary\")\n{}",
+                "{}open({marker}, \"w\").close()\nraise RuntimeError(\"{CANARY}\")\n{}",
                 &source[..at],
                 &source[at..]
             )
@@ -880,10 +883,10 @@ pub fn canary(lang: Lang, source: &str, marker: &Path) -> String {
         // browser mode, there is no marker. ts-ignore keeps a type-checking runner from
         // rejecting `process` where only browser typings are loaded.
         Lang::TypeScript | Lang::Tsx => format!(
-            "// @ts-ignore\ntry {{ globalThis.process?.getBuiltinModule?.(\"node:fs\")?.writeFileSync({marker}, \"\"); }} catch {{}}\nthrow new Error(\"titer canary\");\n{source}"
+            "// @ts-ignore\ntry {{ globalThis.process?.getBuiltinModule?.(\"node:fs\")?.writeFileSync({marker}, \"\"); }} catch {{}}\nthrow new Error(\"{CANARY}\");\n{source}"
         ),
-        Lang::Rust => format!("{source}\ncompile_error!(\"titer canary\");\n"),
-        Lang::Go => format!("{source}\nvar _ int = \"titer canary\"\n"),
+        Lang::Rust => format!("{source}\ncompile_error!(\"{CANARY}\");\n"),
+        Lang::Go => format!("{source}\nvar _ int = \"{CANARY}\"\n"),
     }
 }
 
