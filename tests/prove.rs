@@ -729,3 +729,50 @@ fn a_new_row_in_a_module_level_parametrize_table_makes_its_test_changed() {
         "{report:#}"
     );
 }
+
+#[test]
+fn a_test_in_a_file_whose_path_ends_like_another_keeps_its_own_result() {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!(
+            "[[runner]]\nkind = \"pytest\"\ncommand = [\"{}\", \"-m\", \"pytest\"]\n",
+            fixture_python()
+        ),
+    )
+    .write("app.py", "def f(x):\n    return x\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.py", "def f(x):\n    return x + 1\n")
+        .write("tests/__init__.py", "")
+        .write("nested/__init__.py", "")
+        .write("nested/tests/__init__.py", "")
+        .write(
+            "tests/test_a.py",
+            "from app import f\n\n\ndef test_a():\n    assert f(1) == 2\n",
+        )
+        .write("nested/tests/test_a.py", "def test_a():\n    pass\n");
+
+    let output = repo.titer(&["check", "--json", "--only", "prove,mutate"]);
+
+    let report = stdout_json(&output);
+    let tests: Vec<(&str, &str)> = report["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap(), t["verdict"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        tests,
+        [
+            ("nested/tests/test_a.py::test_a", "passes_on_base"),
+            ("tests/test_a.py::test_a", "assertion"),
+        ],
+        "{report:#}"
+    );
+    let mutants = report["mutants"].as_array().unwrap();
+    assert!(!mutants.is_empty(), "{report:#}");
+    for mutant in mutants {
+        assert_eq!(mutant["killed_by"], "tests/test_a.py::test_a", "{report:#}");
+    }
+}
