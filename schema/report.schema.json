@@ -328,6 +328,13 @@
           "$ref": "#/$defs/GateConfig",
           "description": "The `[gate]` rules from titer.toml."
         },
+        "head_errors": {
+          "description": "Why runners failed on head and reported no test results, one error for each such runner.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "runners": {
           "description": "The runners this report checked, in titer.toml order.",
           "items": {
@@ -369,6 +376,7 @@
         "touches_source",
         "gate",
         "warnings_before_head",
+        "head_errors",
         "canaries",
         "unloaded"
       ],
@@ -378,7 +386,7 @@
       "oneOf": [
         {
           "const": "head",
-          "description": "A changed test fails on head.",
+          "description": "A changed test fails on head, or a runner fails there and reports no test results.",
           "type": "string"
         },
         {

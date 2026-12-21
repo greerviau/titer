@@ -6,22 +6,45 @@
 //! `[gate]` asks for it.
 
 use crate::config::GateConfig;
+use crate::exit;
 use crate::report::{Gate, GateStatus, HeadStatus, MutantOutcome, Report, TestResult, Tier};
 
-/// The error gate when changed tests fail on head, which no verdict can mean anything after.
-pub fn head_not_green(tests: &[TestResult]) -> Option<Gate> {
+/// The error gate when runners fail on head without test results, which `errors` explain, or
+/// changed tests fail there. No verdict can mean anything after either.
+pub fn head_stopped(errors: &[String], tests: &[TestResult]) -> Option<Gate> {
+    let mut reasons = errors.to_vec();
     let red: Vec<&str> = tests
         .iter()
         .filter(|t| t.head == HeadStatus::Red)
         .map(|t| t.id.as_str())
         .collect();
-    (!red.is_empty()).then(|| {
-        Gate::error(format!(
+    if !red.is_empty() {
+        reasons.push(format!(
             "head is not green: {} changed test(s) fail on head: {}",
             red.len(),
-            red.join(", ")
-        ))
+            listed(&red)
+        ));
+    }
+    (!reasons.is_empty()).then_some(Gate {
+        status: GateStatus::Error,
+        exit_code: exit::ERROR,
+        reasons,
     })
+}
+
+/// The first names, and how many more there are: a broken helper can fail hundreds of tests.
+pub fn listed<S: AsRef<str>>(names: &[S]) -> String {
+    const SHOWN: usize = 10;
+    let mut out = names
+        .iter()
+        .take(SHOWN)
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        out.push_str(&format!(", and {} more", names.len() - SHOWN));
+    }
+    out
 }
 
 /// The error gate when every canary survived, so the worktrees never load the mutated code.
@@ -170,6 +193,32 @@ mod tests {
             duration_ms: None,
             unchanged_from_base: false,
         }
+    }
+
+    #[test]
+    fn a_long_list_of_failing_tests_is_cut_to_ten() {
+        let red = |i| TestResult {
+            id: format!("t{i}"),
+            head: HeadStatus::Red,
+            verdict: None,
+            ..test(Verdict::NoResult)
+        };
+        let reasons = |n| {
+            let tests: Vec<TestResult> = (1..=n).map(red).collect();
+            head_stopped(&[], &tests).unwrap().reasons
+        };
+        assert_eq!(
+            reasons(10),
+            [
+                "head is not green: 10 changed test(s) fail on head: t1, t2, t3, t4, t5, t6, t7, t8, t9, t10"
+            ]
+        );
+        assert_eq!(
+            reasons(12),
+            [
+                "head is not green: 12 changed test(s) fail on head: t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, and 2 more"
+            ]
+        );
     }
 
     fn report(tests: Vec<TestResult>, mutants: Vec<MutantOutcome>) -> Report {

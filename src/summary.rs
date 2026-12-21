@@ -77,6 +77,9 @@ pub fn markdown(report: &Report, link_base: Option<&str>, commit: Option<&str>) 
     if report.gate.status == GateStatus::Error {
         for reason in &report.gate.reasons {
             let _ = writeln!(out, "> {}", one_line(reason));
+            if let Some((_, rest)) = reason.split_once('\n') {
+                let _ = writeln!(out, "\n{}\n", code_block(rest));
+            }
         }
         out.push('\n');
     }

@@ -253,6 +253,14 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
         compile_errors: Vec::new(),
         incomplete: false,
     };
+    // Without cargo's metadata no test maps to a target, so nothing would run.
+    if !matches!(req.selection, Selection::Suite)
+        && let Some(error) = &targets::index(&cwd).error
+    {
+        run.runner_error = Some(error.clone());
+        run.incomplete = true;
+        return Ok(run);
+    }
     let sequential = matches!(req.selection, Selection::Tests(_));
     'groups: for group in groups(runner, &cwd, &req.selection) {
         let target_args = match &group.target {

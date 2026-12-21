@@ -154,6 +154,7 @@ fn run_pass(
         gate: ctx.session.config.gate.clone(),
         stopped: None,
         warnings_before_head: 0,
+        head_errors: Vec::new(),
         canaries: 0,
         unloaded: Vec::new(),
     });
@@ -262,7 +263,8 @@ fn stop(report: &mut Report, at: Stop) {
 
 /// Runs the changed tests on head, recording their coverage of the `(runner, file)` pairs
 /// in `coverage`, and reports their head results, which prove replaces with verdicts.
-/// Returns None, with the gate set to error, when a changed test fails on head.
+/// Returns None, with the gate set to error, when a changed test fails on head or a runner
+/// reports no test results there.
 fn head_tier(
     ctx: &Context,
     report: &mut Report,
@@ -308,7 +310,14 @@ fn head_tier(
             })
         })
         .collect();
-    match gate::head_not_green(&report.tests) {
+    let errors: Vec<String> = heads.iter().filter_map(|h| h.error.clone()).collect();
+    let stopped = gate::head_stopped(&errors, &report.tests);
+    report
+        .partial
+        .as_mut()
+        .expect("set by run_pass")
+        .head_errors = errors;
+    match stopped {
         Some(gate) => {
             report.gate = gate;
             Ok(None)

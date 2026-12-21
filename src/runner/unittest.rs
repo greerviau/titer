@@ -75,15 +75,16 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
     cmd.env("PYTHONPATH", runner.python_path(&start));
     let out = runner.exec(cmd, req, std::time::Duration::ZERO)?;
     let mut parsed = parse(&out.stderr, &config.start_dir);
-    // unittest turns only ImportError into a failed test. Any other exception while a
-    // selected module loads crashes the loader before a test runs; every selected module
-    // shares the failure, since the loader stops at the first one.
-    if parsed.outcomes.is_empty()
+    let runner_error = (parsed.outcomes.is_empty()
         && parsed.file_errors.is_empty()
         && !out.timed_out
         && !out.stderr.contains("\nRan ")
-        && out.stderr.contains("Traceback (most recent call last)")
-    {
+        && !out.success())
+    .then(|| output_tail(&out));
+    // unittest turns only ImportError into a failed test. Any other exception while a
+    // selected module loads crashes the loader before a test runs; every selected module
+    // shares the failure, since the loader stops at the first one.
+    if runner_error.is_some() && out.stderr.contains("Traceback (most recent call last)") {
         let lines: Vec<&str> = out.stderr.lines().collect();
         let failure = failure_from(&lines, false);
         let mut modules: Vec<String> = match req.selection {
@@ -103,12 +104,6 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
             })
             .collect();
     }
-    let runner_error = (parsed.outcomes.is_empty()
-        && parsed.file_errors.is_empty()
-        && !out.timed_out
-        && !out.stderr.contains("\nRan ")
-        && !out.success())
-    .then(|| output_tail(&out));
     Ok(TestRun {
         outcomes: parsed.outcomes,
         file_errors: parsed.file_errors,

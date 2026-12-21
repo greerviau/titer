@@ -107,13 +107,21 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
             attempt -= 1;
             continue;
         }
-        let bad = unresolved_selectors(&text, &selectors);
+        let bad = unresolved_selectors(&UNRESOLVED, &text, &selectors);
+        let not_found = !unresolved_selectors(&UNRESOLVED_PATH, &text, &selectors).is_empty();
         if out.exit_code == Some(4) && !bad.is_empty() && attempt <= selectors.len() {
             selectors.retain(|s| !bad.contains(s));
             if !selectors.is_empty() {
                 continue;
             }
         }
+        // Exit code 5 is a run that found no tests.
+        let runner_error = (parsed.outcomes.is_empty()
+            && file_errors.is_empty()
+            && !out.timed_out
+            && !not_found
+            && !matches!(out.exit_code, Some(0 | 5)))
+        .then(|| output_tail(&out));
         // A conftest that fails to load stops pytest before it writes the junit file, and
         // every selected test fails with it.
         if parsed.outcomes.is_empty()
@@ -140,11 +148,7 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
                 });
             }
         }
-        let runner_error = (parsed.outcomes.is_empty()
-            && file_errors.is_empty()
-            && !out.timed_out
-            && !matches!(out.exit_code, Some(0 | 1 | 4 | 5)))
-        .then(|| output_tail(&out));
+        file_errors.extend(parsed.internal_error);
         return Ok(TestRun {
             outcomes: parsed.outcomes,
             file_errors,
@@ -172,10 +176,19 @@ static UNRESOLVED: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Selectors that pytest reported as not found or uncollectable.
-fn unresolved_selectors(text: &str, selectors: &[String]) -> Vec<String> {
+/// [`UNRESOLVED`] with a path that can hold spaces.
+static UNRESOLVED_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^ERROR: (not found:|found no collectors for|file or directory not found:) (.+)$",
+    )
+    .unwrap()
+});
+
+/// Selectors that pytest reported as not found or uncollectable, in lines that match
+/// `pattern`.
+fn unresolved_selectors(pattern: &Regex, text: &str, selectors: &[String]) -> Vec<String> {
     let mut bad = Vec::new();
-    for caps in UNRESOLVED.captures_iter(text) {
+    for caps in pattern.captures_iter(text) {
         // A missing file names only its first selector, but every selector in it is bad.
         let whole_file = caps[1].starts_with("file or directory");
         let reported = &caps[2];
@@ -204,6 +217,8 @@ fn same_selector(reported: &str, selector: &str) -> bool {
 struct Parsed {
     outcomes: Vec<TestOutcome>,
     file_errors: Vec<FileError>,
+    /// An exception in pytest itself or in a hook, which the report gives as a test case.
+    internal_error: Option<FileError>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -316,6 +331,18 @@ fn finish(case: Case, parsed: &mut Parsed) {
     } else {
         case.file.clone()
     };
+    if case.classname == "pytest"
+        && case.name == "internal"
+        && let Some((tag, message, text)) = &case.result
+        && tag == "error"
+        && message == "internal error"
+    {
+        parsed.internal_error = Some(FileError {
+            file: "pytest::internal".to_string(),
+            failure: failure_from(message, text),
+        });
+        return;
+    }
     if case.classname.is_empty()
         && let Some((tag, message, text)) = &case.result
         && tag == "error"
@@ -453,7 +480,7 @@ mod tests {
             "tests/test_c.py::test_c".to_string(),
         ];
         assert_eq!(
-            unresolved_selectors(text, &selectors),
+            unresolved_selectors(&UNRESOLVED, text, &selectors),
             selectors[..2].to_vec()
         );
     }

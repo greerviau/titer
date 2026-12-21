@@ -108,7 +108,8 @@ pub struct TestRun {
     pub past_deadline: bool,
     pub duration: Duration,
     pub max_rss_bytes: u64,
-    /// Set when the runner itself failed, for example on a usage error, and gave no results.
+    /// Set when the runner itself failed, for example on a usage error, and gave no results
+    /// for some or all of the selection. `file_errors` can hold the same failure.
     pub runner_error: Option<String>,
     /// Compile errors that stopped the build. A run with compile errors executed nothing
     /// they affect, so they are never a test failure.
@@ -125,6 +126,13 @@ impl TestRun {
             .iter()
             .filter(|o| !matches!(o.status, Status::Skipped))
             .count()
+    }
+
+    /// The runner's error, when the run has no result for any test, not even a skip.
+    pub fn error_without_results(&self) -> Option<&str> {
+        self.runner_error
+            .as_deref()
+            .filter(|_| self.outcomes.is_empty() && !self.timed_out)
     }
 
     pub fn first_failure(&self) -> Option<(&TestOutcome, &Failure)> {
@@ -259,6 +267,21 @@ impl Runner {
         }
     }
 
+    /// Why no test has a result on head, when the runner failed in `worktree` without one. The
+    /// error names files without the worktree's path, which is gone when it is read.
+    pub fn head_error(&self, run: &TestRun, worktree: &Path) -> Option<String> {
+        let mut error = run.error_without_results()?.to_string();
+        let real = worktree.canonicalize().ok();
+        for dir in real.iter().map(PathBuf::as_path).chain([worktree]) {
+            let dir = dir.display().to_string();
+            error = error.replace(&format!("{dir}/"), "").replace(&dir, ".");
+        }
+        Some(format!(
+            "runner {:?} failed on head and reported no test results:\n{error}",
+            self.name()
+        ))
+    }
+
     /// The repo's command, run in the runner's cwd inside the worktree, with `args` appended.
     pub(crate) fn command(&self, worktree: &Path, args: &[String]) -> Command {
         let mut cmd = self.program(worktree, &self.config.command);
@@ -375,11 +398,23 @@ pub fn same_file(reported: &str, expected: &str) -> bool {
         || expected.ends_with(&format!("/{reported}"))
 }
 
-/// The tail of a runner's output, for error messages.
+/// How many lines of a runner's output an error message holds.
+pub(crate) const TAIL_LINES: usize = 15;
+
+/// The tail of a runner's output, for error messages, or how it ended when it printed nothing.
 pub(crate) fn output_tail(out: &RunOutput) -> String {
     let text = format!("{}\n{}", out.stdout, out.stderr);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(15);
+    if lines.is_empty() {
+        return match (out.exit_code, out.signal) {
+            (Some(code), _) => format!("it printed no error and exited with code {code}"),
+            (None, Some(signal)) => {
+                format!("it printed no error and was killed by signal {signal}")
+            }
+            (None, None) => "it printed no error".to_string(),
+        };
+    }
+    let start = lines.len().saturating_sub(TAIL_LINES);
     lines[start..].join("\n")
 }
 
