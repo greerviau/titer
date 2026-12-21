@@ -261,6 +261,80 @@ fn prove_catches_a_missing_export_before_the_base_run() {
     );
 }
 
+const CONDITIONAL_TEST: &str = r#"import { expect, it, test } from "vitest";
+import { f } from "./f";
+
+const elsewhere = f(0) < 5;
+
+it("adds one", () => {
+  expect(f(1)).toBe(2);
+});
+
+it.skipIf(elsewhere)("needs another platform", () => {
+  throw new Error("should be skipped");
+});
+
+it.skipIf(!elsewhere)("adds one here", () => {
+  expect(f(1)).toBe(2);
+});
+
+it.runIf(!elsewhere)("runs on another platform", () => {
+  throw new Error("should be skipped");
+});
+
+it.runIf(elsewhere)("runs here", () => {
+  expect(f(1)).toBe(2);
+});
+
+test.skipIf(elsewhere)("needs another platform (test)", () => {
+  throw new Error("should be skipped");
+});
+
+test.runIf(elsewhere)("runs here (test)", () => {
+  expect(f(1)).toBe(2);
+});
+"#;
+
+#[test]
+fn a_vitest_condition_decides_whether_a_changed_test_is_skipped() {
+    let repo = Fixture::new();
+    let vitest = fixture_node_modules().join(".bin/vitest");
+    repo.write(
+        "titer.toml",
+        &format!(
+            "[[runner]]\nkind = \"vitest\"\ncommand = [\"{}\", \"run\"]\n",
+            vitest.display()
+        ),
+    )
+    .write(".gitignore", "node_modules\n")
+    .write("package.json", "{\"type\": \"module\"}\n")
+    .write("src/f.ts", "export const f = (x: number) => x;\n");
+    std::os::unix::fs::symlink(fixture_node_modules(), repo.path().join("node_modules")).unwrap();
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("src/f.ts", "export const f = (x: number) => x + 1;\n")
+        .write("src/f.test.ts", CONDITIONAL_TEST);
+
+    let output = repo.titer(&["check", "--json", "--only", "prove"]);
+
+    let report = stdout_json(&output);
+    assert_schema_valid(&report);
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    let row = |name: &str, head: &str, verdict: &str| (name.into(), head.into(), verdict.into());
+    assert_eq!(
+        verdicts(&report),
+        vec![
+            row("adds one", "green", "assertion"),
+            row("needs another platform", "skipped", "skipped"),
+            row("adds one here", "green", "assertion"),
+            row("runs on another platform", "skipped", "skipped"),
+            row("runs here", "green", "assertion"),
+            row("needs another platform (test)", "skipped", "skipped"),
+            row("runs here (test)", "green", "assertion"),
+        ]
+    );
+}
+
 #[test]
 fn a_changed_test_in_a_mixin_runs_in_each_test_case_that_inherits_it() {
     let repo = Fixture::new();
