@@ -4,6 +4,10 @@
 //! treats those items as test code: their lines are never mutated, and prove splices head's
 //! test items into base's source file.
 
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
 use tree_sitter::Node;
 
 use super::{FunctionDef, Lang, TestDef, children, end_line_of, line_of, text};
@@ -332,6 +336,388 @@ pub fn test_ranges(source: &str) -> Vec<(usize, usize)> {
         .into_iter()
         .map(|i| (i.start_byte, i.end_byte))
         .collect()
+}
+
+/// `source` without its test-only code.
+pub fn without_tests(source: &str) -> String {
+    let mut out = source.to_string();
+    for (start, end) in test_ranges(source).into_iter().rev() {
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
+/// Attributes that make an item act without anything naming it.
+const ACTING_ATTRIBUTES: &[&str] = &[
+    "ctor",
+    "distributed_slice",
+    "dtor",
+    "export_name",
+    "global_allocator",
+    "link_section",
+    "no_mangle",
+    "panic_handler",
+];
+
+/// Macros whose items act only on code that names them.
+const NAMING_MACROS: &[&str] = &["lazy_static", "proptest", "thread_local"];
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+}
+
+/// The text of each piece of test code that can change what other code does without that
+/// code naming it. With `whole`, all of `source` is test code. The pieces are:
+///
+/// - An `impl` for a type that the same module or block does not define as test code. A value
+///   of that type can come from code that never names it. Without the `impl` it could, for
+///   example, drop without a trace, or a call could fall back to a trait's own method.
+/// - An item with one of the `ACTING_ATTRIBUTES`.
+/// - A macro call that can expand to either: one in place of an item, or one anywhere of a
+///   macro that `source` defines with such code in its body.
+pub fn acting_on_others(source: &str, whole: bool) -> Vec<String> {
+    acting_ranges(source, whole)
+        .into_iter()
+        .map(|(start, end)| source[start..end].to_string())
+        .collect()
+}
+
+fn acting_ranges(source: &str, whole: bool) -> Vec<(usize, usize)> {
+    let Some(tree) = Lang::Rust.parse(source) else {
+        return Vec::new();
+    };
+    let ranges = if whole {
+        vec![(0, source.len())]
+    } else {
+        test_ranges(source)
+    };
+    let in_tests = |n: Node| {
+        ranges
+            .iter()
+            .any(|(start, end)| *start <= n.start_byte() && n.end_byte() <= *end)
+    };
+    let defines = |n: Node, name: &str| {
+        matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
+            && in_tests(n)
+            && name_of(n, source) == name
+    };
+    let nodes = super::refs::preorder(tree.root_node());
+    let acting_word = |word: &str| ACTING_ATTRIBUTES.contains(&word);
+    let mut expands_to_acting: Vec<&str> = Vec::new();
+    // Each round finds the macros that call one from an earlier round.
+    loop {
+        let known = expands_to_acting.len();
+        for n in nodes.iter().filter(|n| n.kind() == "macro_definition") {
+            let name = name_of(*n, source);
+            let acting = |w: &str| w == "impl" || acting_word(w) || expands_to_acting.contains(&w);
+            if !expands_to_acting.contains(&name) && words(text(*n, source)).any(acting) {
+                expands_to_acting.push(name);
+            }
+        }
+        if expands_to_acting.len() == known {
+            break;
+        }
+    }
+    let acts = |n: Node| match n.kind() {
+        "impl_item" => {
+            let Some(ty) = n.child_by_field_name("type") else {
+                return false;
+            };
+            let ty = ty.child_by_field_name("type").unwrap_or(ty);
+            let own = ty.kind() == "type_identifier"
+                && n.parent().is_some_and(|block| {
+                    children(block)
+                        .into_iter()
+                        .any(|item| defines(item, text(ty, source)))
+                });
+            !own
+        }
+        "attribute_item" => words(text(n, source)).any(acting_word),
+        "macro_invocation" => {
+            let name = n
+                .child_by_field_name("macro")
+                .map_or("", |m| text(m, source));
+            let name = name.rsplit("::").next().unwrap_or(name);
+            let parent = n
+                .parent()
+                .filter(|p| p.kind() == "expression_statement")
+                .and_then(|p| p.parent())
+                .or(n.parent());
+            let for_item =
+                parent.is_some_and(|p| matches!(p.kind(), "source_file" | "declaration_list"));
+            expands_to_acting.contains(&name) || (for_item && !NAMING_MACROS.contains(&name))
+        }
+        _ => false,
+    };
+    nodes
+        .into_iter()
+        .filter(|n| in_tests(*n) && acts(*n))
+        .map(|n| (n.start_byte(), n.end_byte()))
+        .collect()
+}
+
+/// The start of the line that a function without its own body prints, by `with_stubs`.
+pub const STUB: &str = "titer: base cannot compile";
+
+/// A function of test code that does not compile.
+#[derive(Clone)]
+pub struct BrokenFunction {
+    /// The whole function, without its attributes.
+    text: String,
+    /// The compiler's message.
+    pub message: String,
+}
+
+/// The innermost function around `line` of `source`, unless `with_stubs` can do no more
+/// for it.
+pub fn function_at(source: &str, line: u32, message: &str) -> Option<BrokenFunction> {
+    let tree = Lang::Rust.parse(source)?;
+    let function = super::refs::preorder(tree.root_node())
+        .into_iter()
+        .filter(|n| n.kind() == "function_item")
+        .rfind(|n| (line_of(*n)..=end_line_of(*n)).contains(&line))?;
+    let field = |name: &str| function.child_by_field_name(name);
+    let has_stub = text(field("body")?, source).contains(STUB);
+    // The signature of a trait's method cannot change.
+    let in_trait_impl = std::iter::successors(function.parent(), |n| n.parent())
+        .find(|n| matches!(n.kind(), "impl_item" | "function_item" | "mod_item"))
+        .is_some_and(|n| n.child_by_field_name("trait").is_some());
+    let bare = field("return_type").is_some_and(|t| t.kind() == "never_type");
+    (!has_stub || !(in_trait_impl || bare)).then(|| BrokenFunction {
+        text: text(function, source).to_string(),
+        message: message.to_string(),
+    })
+}
+
+/// `source` with a panic as the body of each function in `broken`. Every name then still
+/// means what it means on head, and a test that reaches the function prints `STUB`. A
+/// function that has such a body already gets a signature that names no type. None when a
+/// body holds code that acts on others. With `whole`, all of `source` is test code.
+pub fn with_stubs(source: &str, broken: &[BrokenFunction], whole: bool) -> Option<String> {
+    let tree = Lang::Rust.parse(source)?;
+    let ranges = if whole {
+        vec![(0, source.len())]
+    } else {
+        test_ranges(source)
+    };
+    let acting = acting_ranges(source, whole);
+    let mut out = String::new();
+    let mut copied = 0;
+    // Outer functions come before the ones inside them.
+    for function in super::refs::preorder(tree.root_node()) {
+        let (start, end) = (function.start_byte(), function.end_byte());
+        let in_tests = ranges.iter().any(|(s, e)| *s <= start && end <= *e);
+        if function.kind() != "function_item" || start < copied || !in_tests {
+            continue;
+        }
+        let Some(found) = broken.iter().find(|b| b.text == text(function, source)) else {
+            continue;
+        };
+        let body = function.child_by_field_name("body")?.byte_range();
+        if acting
+            .iter()
+            .any(|(s, e)| body.start <= *s && *e <= body.end)
+        {
+            return None;
+        }
+        out.push_str(&source[copied..start]);
+        if source[body.clone()].contains(STUB) {
+            out.push_str(&bare_signature(function, source)?);
+            out.push_str(&source[body]);
+        } else {
+            out.push_str("#[allow(warnings)] ");
+            // The stub prints, which a `const fn` cannot.
+            let signature = &source[start..body.start];
+            let name = function.child_by_field_name("name")?.start_byte() - start;
+            out.push_str(&CONST.replace(&signature[..name], ""));
+            out.push_str(&signature[name..]);
+            out.push_str(&stub_body(function, source, &found.message));
+        }
+        copied = end;
+    }
+    out.push_str(&source[copied..]);
+    Some(out)
+}
+
+static CONST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bconst\s+").unwrap());
+
+/// A body that prints a line and panics. It writes to stdout itself: libtest keeps back what
+/// `println!` prints, loses it when the binary crashes, and never has it from a thread that an
+/// earlier test started.
+fn stub_body(function: Node, source: &str, message: &str) -> String {
+    let name = name_of(function, source);
+    let message = format!("{STUB} `{name}`: {message}");
+    let line = format!("\n{message}\n");
+    let print = format!(
+        "let _ = ::std::io::Write::write_all(&mut ::std::io::stdout(), {line:?}.as_bytes());"
+    );
+    let panic = format!("::core::panic!(\"{{}}\", {message:?})");
+    // A test that already failed drops its values while it unwinds, and a second panic there
+    // would abort the whole test binary.
+    match name {
+        "drop" => format!("{{ {print} if !::std::thread::panicking() {{ {panic} }} }}"),
+        _ => format!("{{ {print} {panic} }}"),
+    }
+}
+
+/// The signature of `function` with its name, receiver, and number of parameters, and no
+/// type that could be missing. A call that needs more than that does not compile.
+fn bare_signature(function: Node, source: &str) -> Option<String> {
+    let mut signature = String::new();
+    if let Some(visibility) = children(function)
+        .into_iter()
+        .find(|c| c.kind() == "visibility_modifier")
+    {
+        signature.push_str(text(visibility, source));
+        signature.push(' ');
+    }
+    for modifier in modifiers(function, source) {
+        if modifier != "const" {
+            signature.push_str(modifier);
+            signature.push(' ');
+        }
+    }
+    let parameters: Vec<&str> = children(function.child_by_field_name("parameters")?)
+        .into_iter()
+        .filter_map(|p| match (p.kind(), text(p, source)) {
+            ("self_parameter", receiver) if receiver.starts_with('&') => {
+                Some(match receiver.contains("mut") {
+                    true => "&mut self",
+                    false => "&self",
+                })
+            }
+            ("self_parameter", _) => Some("self"),
+            ("parameter", receiver) if receiver.starts_with("self") => Some(receiver),
+            ("parameter", _) => Some("_: impl Sized"),
+            _ => None,
+        })
+        .collect();
+    let name = name_of(function, source);
+    signature.push_str(&format!("fn {name}({}) -> ! ", parameters.join(", ")));
+    Some(signature)
+}
+
+/// The words before `fn`, such as `const`, `async`, or `extern "C"`.
+fn modifiers<'a>(function: Node, source: &'a str) -> Vec<&'a str> {
+    children(function)
+        .into_iter()
+        .find(|c| c.kind() == "function_modifiers")
+        .map_or(Vec::new(), |m| text(m, source).split_whitespace().collect())
+}
+
+/// An item beside a glob import, which hides a name of that import. Once the item is gone, a
+/// use could reach the import's instead of failing to compile.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct Hiding {
+    name: String,
+    /// The path of its module.
+    module: String,
+    /// Extended regexes for a use in the same file that `refs` does not follow, such as an
+    /// alias or one outside its scope, and for a use in another file.
+    pub used_here: String,
+    pub used_elsewhere: String,
+    /// The child modules in other files, when no other file can use the item.
+    pub only_in: Option<BTreeSet<String>>,
+}
+
+/// The hiding items of `before` that `after` lacks although it still has what they hid. In a
+/// `crate_root`, only child modules are other files that can use an item.
+pub fn removed_hiding(before: &str, after: &str, crate_root: bool) -> Vec<Hiding> {
+    let after = HidingItems::of(after, crate_root);
+    HidingItems::of(before, crate_root)
+        .items
+        .into_iter()
+        .filter(|item| !after.items.contains(item) && after.with_glob.contains(&item.module))
+        .collect()
+}
+
+#[derive(Default)]
+struct HidingItems {
+    items: BTreeSet<Hiding>,
+    /// The paths of the modules that have a glob import.
+    with_glob: BTreeSet<String>,
+    /// The child modules of the whole file. None when a `#[path]` can give one any file.
+    child_files: Option<BTreeSet<String>>,
+}
+
+impl HidingItems {
+    fn of(source: &str, crate_root: bool) -> HidingItems {
+        let mut found = HidingItems::default();
+        if let Some(tree) = Lang::Rust.parse(source) {
+            let root = tree.root_node();
+            found.child_files = child_files(root, source);
+            found.add_module(root, "", !crate_root, source);
+        }
+        found
+    }
+
+    /// `reachable` says whether any other file can name the module at `path`.
+    fn add_module(&mut self, module: Node, path: &str, reachable: bool, source: &str) {
+        let items = children(module);
+        let own_files = child_files(module, source);
+        let only_in = |visible: bool, all: &Option<BTreeSet<String>>| match (visible, reachable) {
+            (true, true) => None,
+            (true, false) => all.clone(),
+            (false, _) => own_files.clone(),
+        };
+        let word = |w: &str| format!("(^|[^[:alnum:]_]){w}([^[:alnum:]_]|$)");
+        let globs: Vec<Node> = items
+            .iter()
+            .copied()
+            .filter(|n| n.kind() == "use_declaration" && text(*n, source).contains('*'))
+            .collect();
+        let visible_glob = globs.iter().any(|n| has_visibility(*n));
+        if !globs.is_empty() {
+            self.with_glob.insert(path.to_string());
+        }
+        for item in items {
+            let name = name_of(item, source);
+            if !name.is_empty() && !globs.is_empty() && !is_test_function(item, source) {
+                self.items.insert(Hiding {
+                    name: name.to_string(),
+                    module: path.to_string(),
+                    used_here: match visible_glob {
+                        true => word(name),
+                        false => format!("(^|[^[:alnum:]_]){name}[[:space:]]+as[[:space:]]"),
+                    },
+                    used_elsewhere: word(name),
+                    only_in: only_in(visible_glob, &self.child_files),
+                });
+            }
+            let body = item.child_by_field_name("body");
+            if let ("mod_item", Some(body)) = (item.kind(), body) {
+                let path = format!("{path}::{name}");
+                self.add_module(body, &path, reachable && has_visibility(item), source);
+            }
+        }
+    }
+}
+
+fn has_visibility(node: Node) -> bool {
+    children(node)
+        .iter()
+        .any(|c| c.kind() == "visibility_modifier")
+}
+
+/// The modules under `module` that are files of their own. None when a `#[path]` can give one
+/// any file.
+fn child_files(module: Node, source: &str) -> Option<BTreeSet<String>> {
+    if text(module, source).contains("#[path") {
+        return None;
+    }
+    let modules = super::refs::preorder(module)
+        .into_iter()
+        .filter(|n| n.kind() == "mod_item" && n.child_by_field_name("body").is_none())
+        .map(|n| name_of(n, source).to_string())
+        .collect();
+    Some(modules)
+}
+
+fn is_test_function(item: Node, source: &str) -> bool {
+    attributes(item)
+        .0
+        .into_iter()
+        .any(|a| attribute_parts(a, source).is_some_and(|(path, whole)| marks_test(path, whole)))
 }
 
 /// Whether the file starts with an inner `#![cfg(test)]`.
@@ -934,6 +1320,61 @@ fn top_level() {}
         );
         let gated = "#[cfg(all(test, unix))]\nfn helper() -> i32 {\n    1\n}\n#[cfg(any(test, unix))]\nfn real() {}\n#[cfg(not(test))]\nfn prod() {}\n";
         assert_eq!(test_lines(gated), vec![(1, 4)]);
+    }
+
+    #[test]
+    fn finds_test_code_that_acts_on_code_that_never_names_it() {
+        let source = r#"
+struct Guard;
+impl Drop for Guard { fn drop(&mut self) {} }
+
+#[cfg(test)]
+impl Clone for Guard { fn clone(&self) -> Self { Guard } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Own<T>(T);
+    impl<T> Drop for Own<T> { fn drop(&mut self) {} }
+    impl Guard { fn named(&self) {} }
+    impl Drop for super::Other { fn drop(&mut self) {} }
+    impl<T> Named for T {}
+    thread_local! { static N: u8 = 0; }
+    register!(Guard);
+    macro_rules! install { ($t:ty) => { impl Drop for $t { fn drop(&mut self) {} } }; }
+    macro_rules! two { () => { 2 }; }
+    macro_rules! wrap { () => { install!(super::Other) }; }
+    fn unused() { install!(super::Other); two!(); wrap!(); }
+    #[ctor::ctor]
+    fn init() {}
+    #[unsafe(no_mangle)]
+    extern "C" fn hook() {}
+    #[allow(unused)]
+    fn plain() { println!("x"); }
+    #[test]
+    fn t() { struct Local; impl Drop for Local { fn drop(&mut self) {} } vec![1]; }
+}
+"#;
+        let first_lines = |whole| -> Vec<String> {
+            acting_on_others(source, whole)
+                .iter()
+                .map(|t| t.split(" { ").next().unwrap().to_string())
+                .collect()
+        };
+        let in_tests = [
+            "impl Clone for Guard",
+            "impl Guard",
+            "impl Drop for super::Other",
+            "impl<T> Named for T {}",
+            "register!(Guard)",
+            "install!(super::Other)",
+            "wrap!()",
+            "#[ctor::ctor]",
+            "#[unsafe(no_mangle)]",
+        ];
+        assert_eq!(first_lines(false), in_tests);
+        // `Guard` is test code too then, and its `impl`s stand beside it.
+        assert_eq!(first_lines(true), &in_tests[1..]);
     }
 
     #[test]

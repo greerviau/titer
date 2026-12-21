@@ -4,7 +4,9 @@
 //! not resolved.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use tree_sitter::{Node, Tree};
 
 use super::{Lang, TestDef, end_line_of, line_of, text};
@@ -54,6 +56,8 @@ struct Declaration {
     /// Lines that belong to a nested declaration instead, such as each method of a Rust
     /// `impl`, so an edit there changes the method and not the whole type.
     holes: Vec<(u32, u32)>,
+    /// A Rust `impl`.
+    is_impl: bool,
 }
 
 impl Declaration {
@@ -62,6 +66,13 @@ impl Declaration {
             && !self.holes.iter().any(|(s, e)| (*s..=*e).contains(&line))
     }
 }
+
+/// The names that a placeholder in a Rust format string can capture: `value`, `width`, and
+/// `digits` in `{value:>width$.digits$}`.
+static PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{([A-Za-z_]\w*)?(?::[^{}]*)?\}").unwrap());
+static CAPTURED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\{([A-Za-z_]\w*)|([A-Za-z_]\w*)\$").unwrap());
 
 struct Index {
     lang: Lang,
@@ -102,6 +113,21 @@ impl Index {
                     .or_default()
                     .push((node.start_byte(), used));
             }
+            if lang == Lang::Rust && matches!(node.kind(), "string_literal" | "raw_string_literal")
+            {
+                for placeholder in PLACEHOLDER.find_iter(text(*node, source)) {
+                    for captured in CAPTURED.captures_iter(placeholder.as_str()) {
+                        let name = captured
+                            .get(1)
+                            .or(captured.get(2))
+                            .map_or("", |m| m.as_str());
+                        references
+                            .entry(name.to_string())
+                            .or_default()
+                            .push((node.start_byte() + placeholder.start(), Use::Name));
+                    }
+                }
+            }
         }
         Some(Index {
             lang,
@@ -124,9 +150,9 @@ impl Index {
         })
     }
 
-    /// The bindings of the declarations at `seeds`, and of every declaration that reads
-    /// one of them, such as a table that spreads another.
-    fn propagate(&self, seeds: impl IntoIterator<Item = usize>) -> BTreeSet<Binding> {
+    /// The declarations at `seeds` and every declaration that reads one of them, such as a
+    /// table that spreads another: whether each declaration is one, and what they bind.
+    fn propagate(&self, seeds: impl IntoIterator<Item = usize>) -> (Vec<bool>, BTreeSet<Binding>) {
         let mut done = vec![false; self.declarations.len()];
         let mut changed = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -159,7 +185,37 @@ impl Index {
                 }
             }
         }
-        changed
+        (done, changed)
+    }
+
+    /// The tests that read the declarations at `seeds`, and the text of those declarations
+    /// and of every declaration that reads one of them. A type goes with its `impl`, since a
+    /// test in another file would otherwise use the type without it.
+    fn affected(
+        &self,
+        source: &str,
+        tests: &[TestDef],
+        seeds: impl IntoIterator<Item = usize>,
+    ) -> (BTreeSet<usize>, Vec<String>) {
+        let (mut done, changed) = self.propagate(seeds);
+        let without_impl: BTreeSet<&Binding> = self
+            .declarations
+            .iter()
+            .zip(&done)
+            .filter(|(d, done)| **done && d.is_impl)
+            .flat_map(|(d, _)| &d.bindings)
+            .collect();
+        for (d, done) in self.declarations.iter().zip(&mut done) {
+            *done |= d.bindings.iter().any(|b| without_impl.contains(b));
+        }
+        let texts = self
+            .declarations
+            .iter()
+            .zip(done)
+            .filter(|(_, done)| *done)
+            .map(|(d, _)| source[d.start_byte..d.end_byte].to_string())
+            .collect();
+        (self.readers(tests, &changed), texts)
     }
 
     /// Indexes into `tests` of the tests that read one of `changed`.
@@ -224,35 +280,35 @@ pub fn tests_reading_changed_data(
                 .any(|l| index.declarations[*i].holds_line(*l))
         })
         .collect();
-    let changed = index.propagate(seeds);
+    let (_, changed) = index.propagate(seeds);
     index.readers(tests, &changed)
 }
 
 /// The tests that read the test data at `line`, such as a table whose row does not
-/// compile against base, and the text of each declaration that holds the line. With
-/// `rust_source`, only test code counts as data.
+/// compile against base, and the text of each declaration that holds the line or reads one
+/// that does. With `rust_source`, only test code counts as data. `removed` says whether
+/// that text will go, or stay with the same names.
 pub fn readers_of_data_at(
     lang: Lang,
     source: &str,
     tests: &[TestDef],
     line: u32,
     rust_source: bool,
+    removed: bool,
 ) -> (BTreeSet<usize>, Vec<String>) {
     let Some(index) = Index::new(lang, source, rust_source) else {
         return (BTreeSet::new(), Vec::new());
     };
     let seeds: Vec<usize> = (0..index.declarations.len())
-        .filter(|i| index.declarations[*i].holds_line(line))
-        .collect();
-    let texts = seeds
-        .iter()
-        .map(|i| {
+        .filter(|i| {
             let d = &index.declarations[*i];
-            source[d.start_byte..d.end_byte].to_string()
+            // A trait's method could stand in for one that is removed from an `impl`, so the
+            // `impl` goes whole.
+            let whole = removed && d.is_impl;
+            d.holds_line(line) || (whole && (d.line..=d.end_line).contains(&line))
         })
         .collect();
-    let changed = index.propagate(seeds);
-    (index.readers(tests, &changed), texts)
+    index.affected(source, tests, seeds)
 }
 
 /// `source` without the declarations whose text is one of `texts`, together with the
@@ -282,23 +338,24 @@ pub fn without_declarations(
         }
         spans.push((start, d.end_byte));
     }
-    spans.sort();
-    let mut out = source.to_string();
-    let mut last_start = usize::MAX;
-    for (start, end) in spans.into_iter().rev() {
+    spans.sort_by_key(|(start, end)| (*start, std::cmp::Reverse(*end)));
+    let mut out = String::new();
+    let mut kept_from = 0;
+    for (start, end) in spans {
         // A span inside one already removed went with it.
-        if end > last_start {
+        if start < kept_from {
             continue;
         }
-        out.replace_range(start..end, "");
-        last_start = start;
+        out.push_str(&source[kept_from..start]);
+        kept_from = end;
     }
+    out.push_str(&source[kept_from..]);
     out
 }
 
 /// Every named node under `root`, parents before children. Iterative, since a long
 /// expression can nest deeper than the stack allows.
-fn preorder(root: Node) -> Vec<Node> {
+pub(super) fn preorder(root: Node) -> Vec<Node> {
     let mut out = Vec::new();
     let mut cursor = root.walk();
     loop {
@@ -523,6 +580,7 @@ fn declaration<'a>(
         line: line_of(node),
         end_line: end_line_of(node),
         holes,
+        is_impl: node.kind() == "impl_item",
     })
 }
 
@@ -952,5 +1010,17 @@ mod tests {
             .spawn(move || reading(Lang::Python, &source, &[2]))
             .unwrap();
         assert_eq!(worker.join().unwrap(), vec!["test_x"]);
+    }
+
+    #[test]
+    fn removing_a_declaration_takes_the_ones_inside_it() {
+        let inner = "const X: i32 = gone();";
+        let outer = format!("fn helper() -> i32 {{\n    {inner}\n    X\n}}");
+        let source = format!("{outer}\n\nfn kept() {{}}\n");
+        let texts = [inner.to_string(), outer];
+        assert_eq!(
+            without_declarations(Lang::Rust, &source, &texts, false),
+            "\n\nfn kept() {}\n"
+        );
     }
 }

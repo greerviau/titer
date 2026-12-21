@@ -1,6 +1,8 @@
 //! The prove tier: run the changed tests on head, then on base code with head's test paths
 //! overlaid, and classify each changed test.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -149,7 +151,11 @@ pub fn prove(
             read_base: &read_base,
             aliases: &aliases,
         };
-        let mut statics = static_verdicts(session, runner, head, &trees)?;
+        let mut settled: Vec<Option<(Verdict, String)>> =
+            static_verdicts(session, runner, head, &trees)?
+                .into_iter()
+                .map(|message| message.map(|m| (Verdict::MissingSymbol, m)))
+                .collect();
         let green = head.green();
         let base_run = if green.is_empty() {
             None
@@ -161,7 +167,7 @@ pub fn prove(
                 head,
                 green,
                 base,
-                &mut statics,
+                &mut settled,
             )?)
         };
         for (i, case) in head.cases.iter().enumerate() {
@@ -190,9 +196,9 @@ pub fn prove(
                     result.message = Some("the selection executed no test on head".to_string());
                 }
                 HeadStatus::Green => {
-                    if let Some(message) = &statics[i] {
-                        result.verdict = Some(Verdict::MissingSymbol);
-                        result.message = Some(message.clone());
+                    if let Some((verdict, message)) = &settled[i] {
+                        result.verdict = Some(*verdict);
+                        result.message = (!message.is_empty()).then(|| message.clone());
                     } else if let Some(run) = &base_run {
                         let (verdict, failure) = classify_base(run, case, &runner.config.cwd);
                         result.verdict = Some(verdict);
@@ -210,8 +216,13 @@ pub fn prove(
 }
 
 /// Runs the head-green changed tests on base. A Rust test that does not compile against
-/// base stops its whole target from building, so each round sets aside the tests that the
-/// compile errors fall in as missing symbols, and builds again without them.
+/// base stops its whole target from building, so each round removes the test code that the
+/// compile errors fall in, sets aside the tests that need it as missing symbols, and builds
+/// again. When a round can remove nothing, each file whose test code still has errors loses
+/// all of its test code, and its tests have no result. The run ends with the build error
+/// when no test code holds one.
+///
+/// `settled` gets the verdict and message of each test that the final run does not decide.
 fn run_base(
     session: &Session,
     runner: &Runner,
@@ -219,14 +230,31 @@ fn run_base(
     head: &HeadRun,
     mut selected: Vec<TestCase>,
     base: &Worktree,
-    statics: &mut [Option<String>],
+    settled: &mut [Option<(Verdict, String)>],
 ) -> anyhow::Result<TestRun> {
     let timeout = head.run.duration * 3 + Duration::from_secs(10);
-    let mut set_aside: Vec<TestCase> = Vec::new();
-    // Names that base lacks, imported outside any test, by file.
-    let mut unresolved: Vec<(String, String)> = Vec::new();
-    // Test data that does not compile against base, by file.
-    let mut broken_data: Vec<(String, String)> = Vec::new();
+    // The files whose test code base has from head, with what is left of head's text.
+    let mut files: Vec<(&str, String)> = Vec::new();
+    if runner.config.kind == RunnerKind::Cargo {
+        let mut paths: Vec<&str> = detection.rust_sources.iter().map(String::as_str).collect();
+        paths.extend(detection.test_paths.iter().map(|(_, p)| p.as_str()));
+        paths.retain(|p| Lang::of(p) == Some(Lang::Rust));
+        paths.sort();
+        paths.dedup();
+        for path in paths {
+            files.push((path, read_head(session, path)?));
+        }
+    }
+    let mut stubbed = false;
+    // Once base has a stub, the tests that passed in a run where no test reached one, and
+    // the tests that passed in another run.
+    let mut passed: BTreeSet<String> = BTreeSet::new();
+    let mut early: BTreeSet<String> = BTreeSet::new();
+    let mut settle = |case: &TestCase, verdict: Verdict, message: &str| {
+        if let Some(i) = head.cases.iter().position(|c| c == case) {
+            settled[i] = Some((verdict, message.to_string()));
+        }
+    };
     loop {
         let run = runner.run(&RunRequest {
             worktree: &base.path,
@@ -236,159 +264,352 @@ fn run_base(
             deadline: crate::deadline::Deadline::NONE,
             scratch: &session.run_dir.join("logs"),
         })?;
-        if runner.config.kind != RunnerKind::Cargo || run.compile_errors.is_empty() {
-            return Ok(run);
-        }
-        let Blame {
-            tests: blamed,
-            imports,
-            data,
-        } = blame(&run.compile_errors, &selected, base, session, detection)?;
-        if blamed.is_empty() {
-            return Ok(run);
-        }
-        unresolved.extend(imports);
-        broken_data.extend(data);
-        for (case, message) in &blamed {
-            if let Some(i) = head.cases.iter().position(|c| c == case) {
-                statics[i] = Some(message.clone());
+        if run.compile_errors.is_empty() {
+            if !stubbed {
+                return Ok(run);
             }
-            set_aside.push(case.clone());
+            // A test that reached a stub stopped there, and can leave a state behind that
+            // makes another test fail, or pass when it expects a panic. So the others run
+            // again without it, until no test reaches one.
+            let result = |case: &TestCase| run.result_for(case, &runner.config.cwd);
+            let reached = selected
+                .iter()
+                .any(|c| matches!(result(c), CaseResult::Failed(f) if is_stub(&f)));
+            selected.retain(|case| {
+                match result(case) {
+                    // Without the poison, each test of a shared fixture would take a run.
+                    CaseResult::Failed(f) if is_stub(&f) || (reached && is_poison(&f)) => {
+                        settle(case, Verdict::MissingSymbol, &f.message);
+                        return false;
+                    }
+                    CaseResult::Passed if reached => {
+                        early.insert(case.id.clone());
+                    }
+                    CaseResult::Passed => {
+                        settle(case, Verdict::PassesOnBase, "");
+                        passed.insert(case.id.clone());
+                    }
+                    // The stub or the tests set aside can be why the results differ.
+                    CaseResult::Failed(f) if !reached && early.contains(&case.id) => {
+                        let message = format!(
+                            "the test passed on base beside a broken helper, and failed without it: {}",
+                            f.message
+                        );
+                        settle(case, Verdict::NoResult, &message);
+                        return false;
+                    }
+                    CaseResult::Failed(_) | CaseResult::NotRun => {}
+                    CaseResult::Skipped => {}
+                }
+                true
+            });
+            // A run that timed out would only time out again.
+            let again = reached && !run.timed_out;
+            if !again || selected.is_empty() {
+                if run.timed_out {
+                    for case in selected.iter().filter(|c| !passed.contains(&c.id)) {
+                        settle(case, Verdict::Timeout, TIMED_OUT);
+                    }
+                }
+                return Ok(run);
+            }
+            continue;
         }
-        selected.retain(|c| !set_aside.contains(c));
-        let mut files: Vec<&str> = blamed.iter().map(|(c, _)| c.file.as_str()).collect();
-        files.sort();
-        files.dedup();
-        for file in files {
-            let head_text = read_head(session, file)?;
-            let without = remove_tests(&head_text, file, &set_aside);
-            let names: Vec<&str> = unresolved
-                .iter()
-                .filter(|(f, _)| f == file)
-                .map(|(_, n)| n.as_str())
-                .collect();
-            let without = lang::rust::remove_imports(&without, &names);
-            let texts: Vec<String> = broken_data
-                .iter()
-                .filter(|(f, _)| f == file)
-                .map(|(_, t)| t.clone())
-                .collect();
+        let mut removed = false;
+        let mut stuck: Vec<(&str, &CompileError)> = Vec::new();
+        for i in 0..files.len() {
+            let (file, text) = &files[i];
             let rust_source = detection.rust_sources.iter().any(|f| f == file);
-            let without =
-                lang::refs::without_declarations(Lang::Rust, &without, &texts, rust_source);
+            let compiled = std::fs::read_to_string(base.path.join(*file)).unwrap_or_default();
+            let errors = errors_in_test_code(&run.compile_errors, file, &compiled, rust_source);
+            let Some(first) = errors.first() else {
+                continue;
+            };
+            let Some((blame, without)) =
+                removal(session, &files, file, &errors, &compiled, rust_source)?
+            else {
+                return Ok(run);
+            };
+            for test in &blame.tests {
+                selected.retain(|c| {
+                    let set_aside = test.is(c, file);
+                    if set_aside {
+                        settle(c, Verdict::MissingSymbol, &test.message);
+                    }
+                    !set_aside
+                });
+            }
+            if without == *text {
+                stuck.push((*file, *first));
+                continue;
+            }
+            stubbed |= !blame.functions.is_empty();
             write_base_copy(session, detection, base, file, &without)?;
+            files[i].1 = without;
+            removed = true;
         }
-        if selected.is_empty() {
+        if !removed {
+            for (file, error) in &stuck {
+                let message = format!(
+                    "the build failed:\n{}:{}: {}",
+                    error.file, error.line, error.message
+                );
+                selected.retain(|c| {
+                    if c.file == *file {
+                        settle(c, Verdict::NoResult, &message);
+                    }
+                    c.file != *file
+                });
+                // Base's own test code stays out too: another file's test could call an
+                // older version of a helper there, and fail for a reason that says nothing
+                // about the change.
+                let rust_source = detection.rust_sources.iter().any(|f| f == file);
+                let source = if rust_source {
+                    session.git.read_blob(&session.base_sha, file)?
+                } else {
+                    None
+                };
+                let source = String::from_utf8_lossy(&source.unwrap_or_default()).into_owned();
+                let without = lang::rust::without_tests(&source);
+                let compiled = std::fs::read_to_string(base.path.join(file)).unwrap_or_default();
+                if loses_acting_code(&compiled, &without, rust_source)
+                    || uncovers_used_name(session, &files, file, (&compiled, &without))?
+                {
+                    return Ok(run);
+                }
+                base.write(file, without.as_bytes())?;
+            }
+            files.retain(|(file, _)| !stuck.iter().any(|(s, _)| s == file));
+        }
+        if selected.is_empty() || (!removed && stuck.is_empty()) {
             return Ok(run);
         }
     }
 }
 
-/// What a round of compile errors blames on base.
+const TIMED_OUT: &str = "the base run timed out";
+
+fn is_stub(failure: &Failure) -> bool {
+    failure.message.starts_with(lang::rust::STUB)
+}
+
+/// Whether a test failed on a lock or a `LazyLock` that a panic poisoned.
+fn is_poison(failure: &Failure) -> bool {
+    failure.message.contains("oison")
+}
+
+/// The errors that fall in test code of `file`, whose base copy is `compiled`. Removing
+/// tests cannot fix any other error, such as one in base's own source code.
+fn errors_in_test_code<'a>(
+    errors: &'a [CompileError],
+    file: &str,
+    compiled: &str,
+    rust_source: bool,
+) -> Vec<&'a CompileError> {
+    let spans = rust_source.then(|| lang::rust::test_spans(compiled));
+    errors
+        .iter()
+        .filter(|e| same_file(&e.file, file))
+        .filter(|e| match &spans {
+            Some(spans) => spans.iter().any(|(s, end)| (*s..=*end).contains(&e.line)),
+            None => true,
+        })
+        .collect()
+}
+
+/// What `errors` blame in `file`, and what is left of its text in `files` without that. A
+/// broken function stays, with a panic as its body. None when a remaining test
+/// could fail on base only because titer removed that code.
+fn removal(
+    session: &Session,
+    files: &[(&str, String)],
+    file: &str,
+    errors: &[&CompileError],
+    compiled: &str,
+    rust_source: bool,
+) -> anyhow::Result<Option<(Blame, String)>> {
+    let text = files
+        .iter()
+        .find(|(f, _)| *f == file)
+        .map_or("", |(_, text)| text);
+    let blame = blame(errors, compiled, rust_source);
+    let Some(stubbed) = lang::rust::with_stubs(text, &blame.functions, !rust_source) else {
+        return Ok(None);
+    };
+    let without = blame.remove_from(&stubbed, rust_source);
+    if loses_acting_code(&stubbed, &without, rust_source)
+        || uncovers_used_name(session, files, file, (&stubbed, &without))?
+    {
+        return Ok(None);
+    }
+    Ok(Some((blame, without)))
+}
+
+/// Whether `after` lacks test code of `before` that acts on code which never names it.
+fn loses_acting_code(before: &str, after: &str, rust_source: bool) -> bool {
+    let mut left = lang::rust::acting_on_others(after, !rust_source);
+    lang::rust::acting_on_others(before, !rust_source)
+        .iter()
+        .any(|piece| match left.iter().position(|l| l == piece) {
+            Some(i) => {
+                left.swap_remove(i);
+                false
+            }
+            None => true,
+        })
+}
+
+/// Whether the second text of `file` lacks an item of the first that hid something else of
+/// its name from code that is left, in this file or another.
+fn uncovers_used_name(
+    session: &Session,
+    files: &[(&str, String)],
+    file: &str,
+    (before, after): (&str, &str),
+) -> anyhow::Result<bool> {
+    let crate_root = Path::new(file)
+        .parent()
+        .is_some_and(|dir| dir.ends_with("tests") && !dir.iter().any(|part| part == "src"));
+    let uses = |text: &str, pattern: &str| {
+        Regex::new(&format!("(?m){pattern}")).is_ok_and(|re| re.is_match(text))
+    };
+    for item in lang::rust::removed_hiding(before, after, crate_root) {
+        let pattern = &item.used_elsewhere;
+        let can_use = |path: &str| match &item.only_in {
+            None => true,
+            Some(modules) => path
+                .split('/')
+                .any(|part| modules.contains(part.trim_end_matches(".rs"))),
+        };
+        let mut others = files.iter().filter(|(f, _)| *f != file && can_use(f));
+        if uses(after, &item.used_here) || others.any(|(_, text)| uses(text, pattern)) {
+            return Ok(true);
+        }
+        let mut paths: Vec<String> = match &item.only_in {
+            None => vec!["*.rs".to_string()],
+            Some(modules) => modules
+                .iter()
+                .flat_map(|m| {
+                    [
+                        format!(":(glob)**/{m}.rs"),
+                        format!(":(glob)**/{m}/**/*.rs"),
+                    ]
+                })
+                .collect(),
+        };
+        if paths.is_empty() {
+            continue;
+        }
+        paths.push(format!(":(exclude){file}"));
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        if session.git.grep_any(&session.base_sha, pattern, &paths)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What one file's compile errors blame on base.
 #[derive(Default)]
 struct Blame {
-    /// The selected tests that compile errors fall in, each with its first error.
-    tests: Vec<(TestCase, String)>,
-    /// Unresolved import paths outside every test, by file, to remove with the tests.
-    imports: Vec<(String, String)>,
-    /// The text of test data that does not compile, by file, to remove with its readers.
-    data: Vec<(String, String)>,
+    tests: Vec<BlamedTest>,
+    /// Unresolved import paths outside every test.
+    imports: Vec<String>,
+    /// Functions outside every test, such as helpers.
+    functions: Vec<lang::rust::BrokenFunction>,
+    /// The text of other test data that does not compile, such as a table.
+    data: Vec<String>,
+}
+
+/// A test that needs what base lacks, with its first error.
+struct BlamedTest {
+    suite: Vec<String>,
+    name: String,
+    message: String,
+}
+
+impl BlamedTest {
+    fn is(&self, case: &TestCase, file: &str) -> bool {
+        case.file == file && case.name == self.name && case.suite == self.suite
+    }
+}
+
+impl Blame {
+    /// `text` without the blamed tests, imports, and data.
+    fn remove_from(&self, text: &str, rust_source: bool) -> String {
+        let without = remove_tests(text, &self.tests);
+        let imports: Vec<&str> = self.imports.iter().map(String::as_str).collect();
+        let without = lang::rust::remove_imports(&without, &imports);
+        lang::refs::without_declarations(Lang::Rust, &without, &self.data, rust_source)
+    }
 }
 
 /// An error inside a test blames that test. An error in test data outside every test, such
-/// as a table row that calls what only head has, blames the tests that read the data, and
-/// the data goes with them. Any other error outside every test, such as in a `use`, blames
-/// the tests in its file that name what it reports missing.
-fn blame(
-    errors: &[CompileError],
-    selected: &[TestCase],
-    base: &Worktree,
-    session: &Session,
-    detection: &Detection,
-) -> anyhow::Result<Blame> {
+/// as a table row or a helper that uses what only head has, blames the data, the data that
+/// reads it, and the tests that read either. Any other error outside every test, such as in
+/// a `use`, blames the tests that name what it reports missing. An import that no test names
+/// stays: it can be a trait, and without it a method call could resolve to another method.
+fn blame(errors: &[&CompileError], compiled: &str, rust_source: bool) -> Blame {
+    let defs = lang::find_tests(Lang::Rust, compiled, PythonStyle::Pytest);
+    let holds = |d: &lang::TestDef, e: &CompileError| (d.line..=d.end_line).contains(&e.line);
+    let mut messages: BTreeMap<usize, String> = BTreeMap::new();
     let mut blame = Blame::default();
-    let mut files: Vec<&str> = selected.iter().map(|c| c.file.as_str()).collect();
-    files.sort();
-    files.dedup();
-    for file in files {
-        let errors: Vec<&CompileError> =
-            errors.iter().filter(|e| same_file(&e.file, file)).collect();
-        if errors.is_empty() {
-            continue;
+    let mut add = |tests: &mut dyn Iterator<Item = usize>, error: &CompileError| {
+        for i in tests {
+            messages.entry(i).or_insert_with(|| error.message.clone());
         }
-        let compiled = std::fs::read_to_string(base.path.join(file)).unwrap_or_default();
-        let defs = lang::find_tests(Lang::Rust, &compiled, PythonStyle::Pytest);
-        let head_text = read_head(session, file)?;
-        let head_defs = lang::find_tests(Lang::Rust, &head_text, PythonStyle::Pytest);
-        let rust_source = detection.rust_sources.iter().any(|f| f == file);
-        let outside =
-            |e: &CompileError| !defs.iter().any(|d| (d.line..=d.end_line).contains(&e.line));
-        // For each error in test data, the tests that read the data and its text.
-        let data: Vec<(&CompileError, Vec<&lang::TestDef>, Vec<String>)> = errors
-            .iter()
-            .filter(|e| outside(e))
-            .filter_map(|e| {
-                let (readers, texts) = lang::refs::readers_of_data_at(
-                    Lang::Rust,
-                    &compiled,
-                    &defs,
-                    e.line,
-                    rust_source,
-                );
-                let readers: Vec<&lang::TestDef> = readers.into_iter().map(|i| &defs[i]).collect();
-                (!readers.is_empty() && !texts.is_empty()).then_some((*e, readers, texts))
-            })
-            .collect();
-        for case in selected.iter().filter(|c| c.file == file) {
-            let inside = errors.iter().find(|e| {
-                defs.iter().any(|d| {
-                    (d.line..=d.end_line).contains(&e.line)
-                        && d.name == case.name
-                        && d.suite == case.suite
-                })
-            });
-            let named = || {
-                let text = head_defs
-                    .iter()
-                    .find(|d| d.report_line == case.line)
-                    .map_or("", |d| &head_text[d.start_byte..d.end_byte]);
-                errors.iter().filter(|e| outside(e)).find_map(|e| {
-                    // An unresolved import names a path; the test uses it by the name or
-                    // alias the file imports it as.
-                    let (locals, import) = match unresolved_import(&e.message) {
-                        Some(path) => (lang::rust::local_names(&head_text, &path), Some(path)),
-                        None => (missing_name(&e.message).into_iter().collect(), None),
-                    };
-                    locals
-                        .iter()
-                        .any(|local| mentions(text, local))
-                        .then_some((e, import))
-                })
-            };
-            let reads = data.iter().find(|(_, readers, _)| {
-                readers
-                    .iter()
-                    .any(|d| d.name == case.name && d.suite == case.suite)
-            });
-            if let Some(error) = inside {
-                blame.tests.push((case.clone(), error.message.clone()));
-            } else if let Some((error, _, texts)) = reads {
-                blame.tests.push((case.clone(), error.message.clone()));
-                for text in texts {
-                    let entry = (file.to_string(), text.clone());
-                    if !blame.data.contains(&entry) {
-                        blame.data.push(entry);
-                    }
-                }
-            } else if let Some((error, import)) = named() {
-                blame.tests.push((case.clone(), error.message.clone()));
-                blame
-                    .imports
-                    .extend(import.map(|path| (file.to_string(), path)));
-            }
+    };
+    let (inside, outside): (Vec<&CompileError>, Vec<&CompileError>) = errors
+        .iter()
+        .partition(|e| defs.iter().any(|d| holds(d, e)));
+    for e in inside {
+        add(&mut (0..defs.len()).filter(|i| holds(&defs[*i], e)), e);
+    }
+    for e in &outside {
+        let function = lang::rust::function_at(compiled, e.line, &e.message);
+        let removed = function.is_none();
+        let (readers, texts) = lang::refs::readers_of_data_at(
+            Lang::Rust,
+            compiled,
+            &defs,
+            e.line,
+            rust_source,
+            removed,
+        );
+        add(&mut readers.into_iter(), e);
+        match function {
+            Some(function) => blame.functions.push(function),
+            None => blame.data.extend(texts),
         }
     }
-    Ok(blame)
+    for e in &outside {
+        // An unresolved import names a path; the test uses it by the name or alias the file
+        // imports it as.
+        let import = unresolved_import(&e.message);
+        let names = match &import {
+            Some(path) => lang::rust::local_names(compiled, path),
+            None => missing_name(&e.message).into_iter().collect(),
+        };
+        let mut users = (0..defs.len())
+            .filter(|i| {
+                let text = &compiled[defs[*i].start_byte..defs[*i].end_byte];
+                names.iter().any(|name| mentions(text, name))
+            })
+            .peekable();
+        if users.peek().is_some() {
+            blame.imports.extend(import);
+        }
+        add(&mut users, e);
+    }
+    blame.tests = messages
+        .into_iter()
+        .map(|(i, message)| BlamedTest {
+            suite: defs[i].suite.clone(),
+            name: defs[i].name.clone(),
+            message,
+        })
+        .collect();
+    blame
 }
 
 static BACKTICKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]+)`").unwrap());
@@ -418,15 +639,11 @@ fn mentions(text: &str, name: &str) -> bool {
     Regex::new(&format!(r"\b{}\b", regex::escape(name))).is_ok_and(|re| re.is_match(text))
 }
 
-/// `source` without the tests in `cases` that belong to `file`.
-fn remove_tests(source: &str, file: &str, cases: &[TestCase]) -> String {
+/// `source` without `tests`.
+fn remove_tests(source: &str, tests: &[BlamedTest]) -> String {
     let mut spans: Vec<(usize, usize)> = lang::find_tests(Lang::Rust, source, PythonStyle::Pytest)
         .into_iter()
-        .filter(|d| {
-            cases
-                .iter()
-                .any(|c| c.file == file && c.name == d.name && c.suite == d.suite)
-        })
+        .filter(|d| tests.iter().any(|t| t.name == d.name && t.suite == d.suite))
         .map(|d| (d.start_byte, d.end_byte))
         .collect();
     spans.sort();
@@ -523,7 +740,7 @@ fn classify_base(run: &TestRun, case: &TestCase, cwd: &str) -> (Verdict, Option<
             Some(Failure {
                 kind: FailureKind::Exception,
                 exception_type: None,
-                message: "the base run timed out".to_string(),
+                message: TIMED_OUT.to_string(),
             }),
         ),
         CaseResult::NotRun => (
