@@ -715,6 +715,8 @@ pub fn run(
     let unreached = unreached(ctx, &pairs, &to_run, &executed);
     to_run.retain(|i| !unreached.contains(i));
     skipped.extend(unreached);
+    // Order again: a file whose first lines were skipped still gets a mutant in each round.
+    let to_run = operators::budget_order(to_run, |i| (pairs[*i].0.file.clone(), pairs[*i].0.line));
     let jobs: Vec<Job> = to_run.iter().map(|i| pairs[*i].1.clone()).collect();
     let results = run_jobs(ctx, &worktrees, &plans, &jobs, deadline);
     let mut mutants: Vec<Mutant> = pairs.iter().map(|(m, _)| m.clone()).collect();
@@ -864,10 +866,13 @@ fn follow_up(
     deadline: Deadline,
 ) -> anyhow::Result<Vec<String>> {
     let mut warnings = Vec::new();
+    // In budget order of the survivors alone, so sentinels and reruns rotate across files
+    // as the first runs did.
     let survivors = |mutants: &[Mutant]| -> Vec<usize> {
-        (0..mutants.len())
+        let survived = (0..mutants.len())
             .filter(|i| mutants[*i].outcome == MutantOutcome::Survived)
-            .collect()
+            .collect();
+        operators::budget_order(survived, |i| (mutants[*i].file.clone(), mutants[*i].line))
     };
     // One sentinel per surviving line.
     let mut lines: Vec<(usize, String, u32)> = Vec::new();

@@ -611,3 +611,102 @@ fn exec_under_an_audit_hook_that_denies_writes_still_kills() {
     assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
     assert_eq!(killed, on_line(&without, 2), "{report:#}");
 }
+
+/// A check of a.py and z.py with a test file whose body is `test`, run on one worker. z1 is
+/// the first changed line of z.py, and no test runs it, so coverage skips its mutants. Gives
+/// the report and the functions whose changed line each pytest process found mutated, and
+/// checks that the check exits with `code`.
+fn rotation_check(test: &str, code: i32) -> (Value, Vec<String>) {
+    let repo = Fixture::new();
+    let log = repo.scratch().join("runs.log");
+    let lines = [
+        ("a.py", "    return x + 1\n", "a1"),
+        ("a.py", "    return x + 2\n", "a2"),
+        ("z.py", "    return x + 3\n", "z1"),
+        ("z.py", "    return x + 4\n", "z2"),
+    ];
+    let checks: String = lines
+        .iter()
+        .map(|(file, text, name)| {
+            format!(
+                "    if {text:?} not in (_here / {file:?}).read_text():\n        out.write({:?})\n",
+                format!("{name}\n")
+            )
+        })
+        .collect();
+    repo.write(
+        "titer.toml",
+        &format!(
+            "[[runner]]\nkind = \"pytest\"\ncommand = [\"{}\", \"-m\", \"pytest\"]\n",
+            fixture_python_with_coverage()
+        ),
+    )
+    .write(
+        "conftest.py",
+        &format!(
+            "import pathlib\n\n_here = pathlib.Path(__file__).parent\nwith open({:?}, \"a\") as out:\n{checks}",
+            log.display().to_string()
+        ),
+    )
+    .write("a.py", "def a1(x):\n    return x\n\n\ndef a2(x):\n    return x\n")
+    .write("z.py", "def z1(x):\n    return x\n\n\ndef z2(x):\n    return x\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write(
+        "a.py",
+        "def a1(x):\n    return x + 1\n\n\ndef a2(x):\n    return x + 2\n",
+    )
+    .write(
+        "z.py",
+        "def z1(x):\n    return x + 3\n\n\ndef z2(x):\n    return x + 4\n",
+    )
+    .write("test_all.py", test);
+
+    let output = repo.titer(&[
+        "check",
+        "--json",
+        "--only",
+        "mutate",
+        "--budget",
+        "600s",
+        "--workers",
+        "1",
+    ]);
+    let report = stdout_json(&output);
+    assert_eq!(output.status.code(), Some(code), "{report:#}");
+    let skipped = report["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["file"] == "z.py" && m["line"] == 2)
+        .all(|m| m["outcome"] == "not_executed" && m["duration_ms"].is_null());
+    assert!(skipped, "{report:#}");
+    let runs = std::fs::read_to_string(&log).unwrap();
+    (report, runs.lines().map(str::to_string).collect())
+}
+
+#[test]
+fn mutants_left_after_coverage_still_rotate_across_files() {
+    let (report, runs) = rotation_check(
+        "from a import a1, a2\nfrom z import z2\n\n\ndef test_all():\n    assert a1(0) == 1\n    assert a2(0) == 2\n    assert z2(0) == 4\n",
+        0,
+    );
+    assert_eq!(runs[..3], ["a1", "z2", "a2"], "{runs:?}\n{report:#}");
+}
+
+#[test]
+fn survivor_reruns_still_rotate_across_files() {
+    // The test checks nothing, so every mutant survives and is rerun against the changed
+    // test files after the first runs.
+    let (report, runs) = rotation_check(
+        "from a import a1, a2\nfrom z import z2\n\n\ndef test_all():\n    a1(0)\n    a2(0)\n    z2(0)\n",
+        1,
+    );
+    let first = runs.len() / 2;
+    assert_eq!(runs[..3], ["a1", "z2", "a2"], "{runs:?}\n{report:#}");
+    assert_eq!(
+        runs[first..first + 3],
+        ["a1", "z2", "a2"],
+        "{runs:?}\n{report:#}"
+    );
+}
