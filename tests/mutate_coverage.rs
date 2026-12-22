@@ -611,3 +611,81 @@ fn exec_under_an_audit_hook_that_denies_writes_still_kills() {
     assert!(killed.iter().all(|o| o.0 == "killed"), "{report:#}");
     assert_eq!(killed, on_line(&without, 2), "{report:#}");
 }
+
+#[test]
+fn mutants_left_after_coverage_still_rotate_across_files() {
+    // z1 is the first changed line of z.py, and no test runs it. Its mutants are skipped,
+    // so z.py's next line must take its place in the first round.
+    let repo = Fixture::new();
+    let log = repo.scratch().join("runs.log");
+    let lines = [
+        ("a.py", "    return x + 1\n", "a1"),
+        ("a.py", "    return x + 2\n", "a2"),
+        ("z.py", "    return x + 3\n", "z1"),
+        ("z.py", "    return x + 4\n", "z2"),
+    ];
+    // Each pytest process logs the function whose changed line a mutant replaced.
+    let checks: String = lines
+        .iter()
+        .map(|(file, text, name)| {
+            format!(
+                "    if {text:?} not in (_here / {file:?}).read_text():\n        out.write({:?})\n",
+                format!("{name}\n")
+            )
+        })
+        .collect();
+    repo.write(
+        "titer.toml",
+        &format!(
+            "[[runner]]\nkind = \"pytest\"\ncommand = [\"{}\", \"-m\", \"pytest\"]\n",
+            fixture_python_with_coverage()
+        ),
+    )
+    .write(
+        "conftest.py",
+        &format!(
+            "import pathlib\n\n_here = pathlib.Path(__file__).parent\nwith open({:?}, \"a\") as out:\n{checks}",
+            log.display().to_string()
+        ),
+    )
+    .write("a.py", "def a1(x):\n    return x\n\n\ndef a2(x):\n    return x\n")
+    .write("z.py", "def z1(x):\n    return x\n\n\ndef z2(x):\n    return x\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write(
+        "a.py",
+        "def a1(x):\n    return x + 1\n\n\ndef a2(x):\n    return x + 2\n",
+    )
+    .write(
+        "z.py",
+        "def z1(x):\n    return x + 3\n\n\ndef z2(x):\n    return x + 4\n",
+    )
+    .write(
+        "test_all.py",
+        "from a import a1, a2\nfrom z import z2\n\n\ndef test_all():\n    assert a1(0) == 1\n    assert a2(0) == 2\n    assert z2(0) == 4\n",
+    );
+
+    let output = repo.titer(&[
+        "check",
+        "--json",
+        "--only",
+        "mutate",
+        "--budget",
+        "600s",
+        "--workers",
+        "1",
+    ]);
+    let report = stdout_json(&output);
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    assert!(
+        on_line(&report, 2)
+            .iter()
+            .filter(|o| o.0 == "not_executed")
+            .count()
+            > 0,
+        "{report:#}"
+    );
+    let runs = std::fs::read_to_string(&log).unwrap();
+    let order: Vec<&str> = runs.lines().take(3).collect();
+    assert_eq!(order, ["a1", "z2", "a2"], "{runs}\n{report:#}");
+}

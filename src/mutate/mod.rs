@@ -715,6 +715,8 @@ pub fn run(
     let unreached = unreached(ctx, &pairs, &to_run, &executed);
     to_run.retain(|i| !unreached.contains(i));
     skipped.extend(unreached);
+    // Order again: a file whose first lines were skipped still gets a mutant in each round.
+    let to_run = operators::budget_order(to_run, |i| (pairs[*i].0.file.clone(), pairs[*i].0.line));
     let jobs: Vec<Job> = to_run.iter().map(|i| pairs[*i].1.clone()).collect();
     let results = run_jobs(ctx, &worktrees, &plans, &jobs, deadline);
     let mut mutants: Vec<Mutant> = pairs.iter().map(|(m, _)| m.clone()).collect();
