@@ -209,6 +209,31 @@ fn a_partial_whose_head_is_not_green_stops_every_runner_after_merge() {
 }
 
 #[test]
+fn a_runner_that_cannot_start_and_one_with_a_failing_test_both_give_a_reason() {
+    let repo = two_runner_repo();
+    repo.write("api/pytest.ini", "[pytest]\naddopts = --nope\n")
+        .write(
+            "nlp/tests/test_scale.py",
+            "from app import scale\n\n\ndef test_doubles():\n    assert scale(2) == 5\n",
+        );
+
+    let report = assert_merge_matches_full_check(&repo, &["--only", "prove"]);
+
+    let reasons = report["gate"]["reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 2, "{report:#}");
+    let first = reasons[0].as_str().unwrap();
+    assert!(
+        first.starts_with("runner \"api\" failed on head and reported no test results:\n"),
+        "{first}"
+    );
+    assert!(first.contains("unrecognized arguments: --nope"), "{first}");
+    assert_eq!(
+        reasons[1],
+        "head is not green: 1 changed test(s) fail on head: tests/test_scale.py::test_doubles"
+    );
+}
+
+#[test]
 fn a_runner_whose_tests_never_load_its_module_is_not_an_error_when_another_loads_its_own() {
     let repo = two_runner_repo();
     // nlp's changed test no longer imports the module that its change mutates.
@@ -329,7 +354,7 @@ fn every_runner_whose_suite_fails_on_head_is_named_after_merge() {
 }
 
 #[test]
-fn merge_refuses_a_partial_stopped_at_head_without_a_failing_test() {
+fn merge_refuses_a_partial_stopped_at_head_without_a_failure() {
     let repo = two_runner_repo();
     let (path, mut report) = partial(&repo, "api", &["--only", "scan"]);
     report["partial"]["stopped"] = serde_json::json!("head");

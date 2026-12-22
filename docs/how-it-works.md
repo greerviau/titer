@@ -153,4 +153,6 @@ By default the gate fails only on an unproven change. A change is unproven when 
 
 Survivors, passes on base, scan findings, and CRAP scores fail the gate only when `[gate]` in `titer.toml` asks. See [configuration](configuration.md#gate).
 
-The gate exits 2 when the check cannot run: a changed test fails on head, the canary survives, the config is invalid, or a git command fails.
+The gate exits 2 when the check cannot run: a changed test fails on head, a runner fails on head and reports no test results, the canary survives, the config is invalid, or a git command fails.
+
+A runner that fails on head and reports no test results, for example on a config error, a `conftest.py` or global setup that raises, or a crate that does not compile, is an error of its own. The reason names the runner and quotes its error, and its changed tests have no result.

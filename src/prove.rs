@@ -27,6 +27,9 @@ pub struct HeadRun {
     pub cases: Vec<TestCase>,
     pub results: Vec<CaseResult>,
     pub run: TestRun,
+    /// Why the runner failed without a result for any test. The failure then says nothing about
+    /// one test.
+    pub error: Option<String>,
     /// The coverage the run recorded, when the runner has a coverage tool and every changed
     /// test passed under it.
     pub coverage: Option<crate::coverage::Pending>,
@@ -84,9 +87,13 @@ pub fn run_head(
             .collect();
         let dir = session.run_dir.join(&format!("coverage-{i}"));
         let (run, coverage) = crate::coverage::run_head(runner, &req, &dir, &files)?;
+        let error = runner.head_error(&run, &head.path);
         let results = cases
             .iter()
             .map(|c| {
+                if error.is_some() {
+                    return CaseResult::NotRun;
+                }
                 if run.timed_out {
                     return CaseResult::Failed(Failure {
                         kind: FailureKind::Exception,
@@ -111,6 +118,7 @@ pub fn run_head(
             cases,
             results,
             run,
+            error,
             coverage,
         });
     }

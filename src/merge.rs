@@ -36,9 +36,9 @@ pub fn merge(partials: Vec<Report>) -> anyhow::Result<Report> {
             merged.crap.clear();
             merged.warnings.truncate(partial.warnings_before_head);
             merged.warnings.sort();
-            merged.gate = gate::head_not_green(&merged.tests).ok_or_else(|| {
+            merged.gate = gate::head_stopped(&partial.head_errors, &merged.tests).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "a report to merge stopped at head but has no test that fails there"
+                    "a report to merge stopped at head but has no test or runner that fails there"
                 )
             })?;
         }
@@ -111,6 +111,7 @@ pub fn combine(partials: Vec<Report>) -> anyhow::Result<Report> {
         gate: parts[0].gate.clone(),
         stopped,
         warnings_before_head: 0,
+        head_errors: Vec::new(),
         canaries: 0,
         unloaded: Vec::new(),
     };
@@ -123,6 +124,9 @@ pub fn combine(partials: Vec<Report>) -> anyhow::Result<Report> {
         union(&mut late, &report.warnings[split..]);
         summary.runners.extend(partial.runners.iter().cloned());
         summary.touches_source |= partial.touches_source;
+        summary
+            .head_errors
+            .extend(partial.head_errors.iter().cloned());
         summary.canaries += partial.canaries;
         summary.unloaded.extend(partial.unloaded.iter().cloned());
         union(&mut combined.not_analyzed, &report.not_analyzed);
@@ -142,6 +146,7 @@ pub fn combine(partials: Vec<Report>) -> anyhow::Result<Report> {
     combined.crap.sort_by(|a, b| a.file.cmp(&b.file));
     combined.tests.sort_by(|a, b| a.file.cmp(&b.file));
     combined.mutants = budget_order(combined.mutants, |m| (m.file.clone(), m.line));
+    summary.head_errors.sort();
     summary.unloaded.sort();
     errors.sort();
     combined.gate = if errors.is_empty() {

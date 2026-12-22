@@ -19,8 +19,8 @@ use serde_json::Value;
 use conditions::Skipped;
 
 use super::{
-    Failure, FailureKind, FileError, RunRequest, Runner, Selection, Status, TestOutcome, TestRun,
-    cwd_relative, output_tail, same_file,
+    Failure, FailureKind, FileError, RunRequest, Runner, Selection, Status, TAIL_LINES,
+    TestOutcome, TestRun, cwd_relative, output_tail, same_file,
 };
 
 /// `path:line`, with `path` relative to the runner's cwd.
@@ -204,8 +204,8 @@ fn run_with(
             }
             return Ok(empty_run(&out, spent));
         }
-        let runner_error =
-            (json.trim().is_empty() && !out.timed_out && !out.success()).then(|| output_tail(&out));
+        let mut runner_error =
+            (json.trim().is_empty() && !out.timed_out && !out.success()).then(|| error_text(&out));
         let mut file_errors = parsed.file_errors;
         // vitest also fails a run for errors outside any test, such as an unhandled
         // rejection, and then reports every test as passed. The run still failed, so the
@@ -220,10 +220,16 @@ fn run_with(
             && !failed_test
             && file_errors.is_empty()
         {
+            // Without a test in the report, what failed came first, such as a global setup.
+            if !parsed.any_test {
+                runner_error = Some(error_text(&out));
+            }
             let failure = Failure {
                 kind: FailureKind::Exception,
                 exception_type: None,
-                message: "vitest failed the run after its tests passed, for example on an unhandled error".to_string(),
+                message: runner_error.clone().unwrap_or_else(|| {
+                    "vitest failed the run after its tests passed, for example on an unhandled error".to_string()
+                }),
             };
             let files: Vec<String> = match req.selection {
                 Selection::Tests(_) => selected_lines
@@ -299,6 +305,38 @@ fn cache_flags(runner: &Runner, worktree: &std::path::Path) -> Vec<String> {
     flags
 }
 
+/// What vitest printed about its failure: from its first error on, or else the end of the
+/// output. npm's notices and most stack frames, which can crowd the error out, are left out.
+/// The first frames in the repo's code stay.
+fn error_text(out: &crate::process::RunOutput) -> String {
+    const FRAMES: usize = 3;
+    let keep = |text: &str| {
+        let mut frames = 0;
+        strip_ansi(text)
+            .lines()
+            .filter(|l| {
+                let frame = FRAME.is_match(l);
+                frames = if frame { frames + 1 } else { 0 };
+                !l.trim().is_empty() && !NOISE.is_match(l) && frames <= FRAMES
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let out = crate::process::RunOutput {
+        stdout: keep(&out.stdout),
+        stderr: keep(&out.stderr),
+        ..out.clone()
+    };
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    match lines.iter().position(|l| ERROR_START.is_match(l)) {
+        Some(start) => {
+            let end = lines.len().min(start + TAIL_LINES);
+            lines[start..end].join("\n")
+        }
+        None => output_tail(&out),
+    }
+}
+
 fn empty_run(out: &crate::process::RunOutput, spent: Duration) -> TestRun {
     TestRun {
         outcomes: Vec::new(),
@@ -325,6 +363,15 @@ fn split_selector(selector: &str) -> Option<(String, u32)> {
 }
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap());
+static FRAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(at|\u{276f}) ").unwrap());
+static ERROR_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(failed to load config from |\u{23af}+ .*Error)").unwrap());
+static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(npm notice |JSON report written to |\s*(at|\u{276f}) .*(node_modules/|\(?node:))",
+    )
+    .unwrap()
+});
 static MISSING_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Couldn't find file (\S+?)\.? Note").unwrap());
 static NO_TEST_AT_LINE: LazyLock<Regex> =
@@ -340,6 +387,8 @@ pub fn strip_ansi(text: &str) -> String {
 struct Parsed {
     outcomes: Vec<TestOutcome>,
     file_errors: Vec<FileError>,
+    /// The report has a test, selected or not.
+    any_test: bool,
     /// `file:line` selectors that vitest reported as having no test.
     bad_lines: Vec<String>,
 }
@@ -377,6 +426,7 @@ fn parse(json: &str, selected: Option<&[(String, u32)]>, roots: &[std::path::Pat
             }
             continue;
         }
+        parsed.any_test |= !assertions.is_empty();
         let ran_any = assertions
             .iter()
             .any(|a| matches!(a["status"].as_str(), Some("passed" | "failed")));

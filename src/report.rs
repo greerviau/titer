@@ -86,6 +86,8 @@ pub struct Partial {
     pub stopped: Option<Stop>,
     /// How many of `warnings` came before the head run; a check that stops keeps only these.
     pub warnings_before_head: usize,
+    /// Why runners failed on head and reported no test results, one error for each such runner.
+    pub head_errors: Vec<String>,
     /// Modules checked for loading, by a canary that ran or by coverage showing their code ran.
     pub canaries: usize,
     /// Modules whose canary survived: the selected tests never load them.
@@ -97,7 +99,7 @@ pub struct Partial {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
-    /// A changed test fails on head.
+    /// A changed test fails on head, or a runner fails there and reports no test results.
     Head,
     /// Mutation could not run.
     Mutate,

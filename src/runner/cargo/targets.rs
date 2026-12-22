@@ -69,6 +69,8 @@ pub struct Index {
     features: HashMap<String, serde_json::Value>,
     /// Cwd-relative dirs of the workspace members' manifests.
     pub members: Vec<String>,
+    /// Why cargo could not describe the packages, which leaves everything else empty.
+    pub error: Option<String>,
 }
 
 impl Index {
@@ -165,8 +167,12 @@ pub fn index(cwd: &Path) -> Arc<Index> {
 
 fn build(cwd: &Path) -> Index {
     let mut index = Index::default();
-    let Some(meta) = metadata(cwd) else {
-        return index;
+    let meta = match metadata(cwd) {
+        Ok(meta) => meta,
+        Err(error) => {
+            index.error = Some(error);
+            return index;
+        }
     };
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let rel = |path: &str| -> Option<String> {
@@ -286,7 +292,7 @@ fn build(cwd: &Path) -> Index {
 /// `cargo metadata` for the workspace in `cwd`. It reads manifests only and writes
 /// nothing. It runs cargo itself, never the runner's command: detection reads the user's
 /// checkout and must not run the repo's own scripts there.
-fn metadata(cwd: &Path) -> Option<serde_json::Value> {
+fn metadata(cwd: &Path) -> Result<serde_json::Value, String> {
     let mut cmd = std::process::Command::new("cargo");
     cmd.args([
         "metadata",
@@ -296,11 +302,13 @@ fn metadata(cwd: &Path) -> Option<serde_json::Value> {
         "--offline",
     ])
     .current_dir(cwd);
-    let out = crate::process::output(cmd).ok()?;
+    let out = crate::process::output(cmd).map_err(|e| format!("cannot run cargo metadata: {e}"))?;
     if !out.status.success() {
-        return None;
+        let error = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("cargo metadata failed:\n{}", error.trim()));
     }
-    serde_json::from_slice(&out.stdout).ok()
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("cannot read cargo metadata's output: {e}"))
 }
 
 /// The targets a manifest marks `harness = false`: titer cannot select or read their tests.

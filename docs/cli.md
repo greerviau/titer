@@ -62,9 +62,9 @@ titer merge [OPTIONS] FILE...
 
 `merge` combines partial reports into one report and its gate. Run `titer check --runner NAME --json` once per runner, for example in one CI job each, save each report, and pass them all to `merge`. When the reports cover every runner, the merged report and gate are the ones a full `titer check` gives, apart from timing: a full check runs the same pass for each runner. Where the budget stops mutation partway, which mutants finish depends on wall-clock time, in any two runs. Its `timing` adds up the partials' durations.
 
-A partial report's gate only reports errors, such as a changed test that fails on head, so `check --runner` exits 0 or 2. Its `partial` field holds what `merge` needs to decide the gate: the runners it covers, whether their changes touch source, the `[gate]` rules, where the check stopped with an error, and its canaries. `merge` evaluates the gate once, on the merged report, the way a full check does:
+A partial report's gate only reports errors, such as a changed test that fails on head, so `check --runner` exits 0 or 2. Its `partial` field holds what `merge` needs to decide the gate: the runners it covers, whether their changes touch source, the `[gate]` rules, where the check stopped with an error, the errors of runners that failed on head and reported no test results, and its canaries. `merge` evaluates the gate once, on the merged report, the way a full check does:
 
-- When a changed test fails on head in any partial, the merged report keeps only head results, with no verdicts, mutants, or CRAP scores, and its gate is an error.
+- When a changed test fails on head in any partial, or a runner fails there and reports no test results, the merged report keeps only head results, with no verdicts, mutants, or CRAP scores, and its gate is an error.
 - When mutation could not run in any partial, the merged report has no mutants or CRAP scores, and its gate is an error with those reasons.
 - When the canary survived in every mutated module of every partial, the gate is an error. A runner whose tests never load its own modules is not an error when another runner's tests load theirs.
 
@@ -110,7 +110,7 @@ titer writes only MCP messages to stdout, and logs to stderr. The server exits w
 |---|---|
 | 0 | The gate passes, or `check --runner` wrote a partial report. |
 | 1 | The gate fails. |
-| 2 | The check could not run: a changed test fails on head, the canary survives, the config is invalid, or a git command fails. For `merge`, a file cannot be read or the reports cannot be merged. |
+| 2 | The check could not run: a changed test fails on head, a runner fails on head and reports no test results, the canary survives, the config is invalid, or a git command fails. For `merge`, a file cannot be read or the reports cannot be merged. |
 
 [How titer works](how-it-works.md#the-gate) describes what the gate checks.
 

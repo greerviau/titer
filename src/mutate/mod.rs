@@ -121,6 +121,9 @@ pub fn plan(
             deadline: Deadline::NONE,
             scratch: &ctx.session.run_dir.join("logs"),
         })?;
+        if let Some(error) = r.head_error(&run, &head.path) {
+            bail!("{error}");
+        }
         let failed: Vec<String> = run
             .outcomes
             .iter()
@@ -135,7 +138,7 @@ pub fn plan(
                 if failed.is_empty() {
                     String::new()
                 } else {
-                    format!(": {}", failed.join(", "))
+                    format!(": {}", crate::gate::listed(&failed))
                 }
             );
         }
