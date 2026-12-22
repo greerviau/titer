@@ -476,3 +476,305 @@ fn the_comment_shows_the_whole_error() {
     );
     assert!(text.contains("unrecognized arguments: --nope"), "{text}");
 }
+
+/// Asserts that no test is proven and no mutant is killed, each with `no_result`, and that
+/// the gate does not pass.
+fn assert_nothing_shown(repo: &Fixture, error: &str) {
+    let (code, report) = check(repo, &["--only", "prove"]);
+    assert_eq!(code, Some(1), "{report:#}");
+    for test in report["tests"].as_array().unwrap() {
+        assert_eq!(test["head"], "green", "{report:#}");
+        assert_eq!(test["verdict"], "no_result", "{report:#}");
+        let message = test["message"].as_str().unwrap();
+        assert!(message.starts_with("no test ran on base: "), "{message}");
+        assert!(message.contains(error), "{message}");
+    }
+
+    let (code, report) = check(repo, &["--only", "mutate"]);
+    assert_eq!(code, Some(1), "{report:#}");
+    let mutants = report["mutants"].as_array().unwrap();
+    assert!(!mutants.is_empty(), "{report:#}");
+    for mutant in mutants {
+        assert_eq!(mutant["outcome"], "no_result", "{report:#}");
+        assert_eq!(mutant["killed_by"], Value::Null, "{report:#}");
+    }
+}
+
+#[test]
+fn a_conftest_that_fails_on_base_or_under_a_mutant_shows_nothing() {
+    let repo = python_repo("pytest", "pytest", &[]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("app.py", "def allowed(mode):\n    return mode == \"old\"\n")
+        .write(
+            "conftest.py",
+            "from app import allowed\n\nif not allowed(\"old\"):\n    raise RuntimeError(\"mode is not allowed\")\n",
+        );
+    repo.remove("test_app.py");
+    repo.commit_all("base with a conftest");
+    repo.git(&["checkout", "-q", "-B", "fix"]);
+    repo.write("app.py", "def allowed(mode):\n    return mode == \"new\"\n")
+        .write(
+            "conftest.py",
+            "from app import allowed\n\nif not allowed(\"new\"):\n    raise RuntimeError(\"mode is not allowed\")\n",
+        )
+        .write("test_app.py", "def test_unrelated():\n    assert 1 + 1 == 2\n");
+
+    assert_nothing_shown(&repo, "RuntimeError: mode is not allowed");
+}
+
+#[test]
+fn a_global_setup_that_fails_on_base_or_under_a_mutant_shows_nothing() {
+    let setup = |mode: &str| {
+        format!(
+            "import {{ allowed }} from \"../src/mode\";\n\nexport default () => {{\n  if (!allowed(\"{mode}\")) throw new Error(\"mode is not allowed\");\n}};\n"
+        )
+    };
+    let allowed = |mode: &str| {
+        format!("export const allowed = (mode: string) => {{\n  return mode === \"{mode}\";\n}};\n")
+    };
+    let repo = vitest_repo(
+        &[
+            GLOBAL_SETUP,
+            ("test/setup.test.ts", &setup("old")),
+            ("src/mode.ts", &allowed("old")),
+        ],
+        &[
+            ("test/setup.test.ts", &setup("new")),
+            ("src/mode.ts", &allowed("new")),
+            ("src/f.ts", "export const f = (x: number) => x;\n"),
+            (
+                "src/f.test.ts",
+                "import { expect, it } from \"vitest\";\n\nit(\"adds\", () => {\n  expect(1 + 1).toBe(2);\n});\n",
+            ),
+        ],
+    );
+
+    assert_nothing_shown(&repo, "Error: mode is not allowed");
+}
+
+#[test]
+fn a_crash_of_the_unittest_loader_on_base_or_under_a_mutant_shows_nothing() {
+    let repo = python_repo(
+        "unittest",
+        "unittest",
+        &[(
+            "test_new.py",
+            "import unittest\n\nfrom app import f\n\nif f(1) != 2:\n    raise RuntimeError(\"f is broken\")\n\n\nclass N(unittest.TestCase):\n    def test_new(self):\n        self.assertEqual(1 + 1, 2)\n",
+        )],
+    );
+
+    assert_nothing_shown(&repo, "f is broken");
+}
+
+#[test]
+fn a_canary_in_a_module_that_only_conftest_imports_shows_that_it_loads() {
+    let repo = python_repo(
+        "pytest",
+        "pytest",
+        &[
+            (
+                "conftest.py",
+                "import pytest\n\nimport app\n\n\n@pytest.fixture\ndef f():\n    return app.f\n",
+            ),
+            ("test_app.py", "def test_f(f):\n    assert f(1) == 2\n"),
+        ],
+    );
+
+    let (code, report) = check(&repo, &["--only", "mutate"]);
+
+    assert_eq!(code, Some(0), "{report:#}");
+    let mutants = report["mutants"].as_array().unwrap();
+    assert!(
+        mutants
+            .iter()
+            .any(|m| m["killed_by"] == "test_app.py::test_f"),
+        "{report:#}"
+    );
+}
+
+#[test]
+fn a_canary_in_a_module_that_only_a_session_hook_imports_shows_that_it_loads() {
+    let repo = python_repo(
+        "pytest",
+        "pytest",
+        &[
+            (
+                "conftest.py",
+                "import pytest\n\n\ndef pytest_sessionstart(session):\n    import app\n\n    session.config.app = app\n\n\n@pytest.fixture\ndef f(pytestconfig):\n    return pytestconfig.app.f\n",
+            ),
+            ("test_app.py", "def test_f(f):\n    assert f(1) == 2\n"),
+        ],
+    );
+
+    let (code, report) = check(&repo, &["--only", "mutate"]);
+
+    assert_eq!(code, Some(0), "{report:#}");
+}
+
+#[test]
+fn a_canary_that_leaves_no_marker_in_a_global_setup_shows_that_it_loads() {
+    let config = format!(
+        "// Node before 20.16 has no getBuiltinModule.\nprocess.getBuiltinModule = undefined;\n\n{}",
+        GLOBAL_SETUP.1
+    );
+    let repo = vitest_repo(
+        &[],
+        &[
+            ("vitest.config.ts", &config),
+            (
+                "test/setup.test.ts",
+                "import { f } from \"../src/f\";\n\nexport default ({ provide }: any) => {\n  provide(\"two\", f(1));\n};\n",
+            ),
+            (
+                "src/f.test.ts",
+                "import { expect, inject, it } from \"vitest\";\n\nit(\"adds one\", () => {\n  expect(inject(\"two\" as never)).toBe(2);\n});\n",
+            ),
+        ],
+    );
+
+    let (code, report) = check(&repo, &["--only", "mutate"]);
+
+    assert_eq!(code, Some(0), "{report:#}");
+}
+
+#[test]
+fn a_canary_that_breaks_a_setup_without_loading_is_not_confirmed() {
+    let repo = python_repo(
+        "pytest",
+        "pytest",
+        &[
+            (
+                "conftest.py",
+                "import ast\nimport pathlib\n\nsource = pathlib.Path(__file__).with_name(\"app.py\").read_text()\nif any(isinstance(node, ast.Raise) for node in ast.walk(ast.parse(source))):\n    raise ValueError(\"app.py must not raise\")\n",
+            ),
+            ("test_app.py", "def test_f():\n    assert 1 + 1 == 2\n"),
+        ],
+    );
+
+    let (code, report) = check(&repo, &["--only", "mutate"]);
+
+    assert_eq!(code, Some(2), "{report:#}");
+    let reason = report["gate"]["reasons"][0].as_str().unwrap();
+    assert!(
+        reason.contains("the canary neither failed nor passed"),
+        "{reason}"
+    );
+}
+
+/// Asserts that every changed test is a missing symbol, for a reason that holds `error`.
+fn assert_missing_symbol(repo: &Fixture, error: &str) {
+    let (_, report) = check(repo, &["--only", "prove"]);
+    let tests = report["tests"].as_array().unwrap();
+    assert!(!tests.is_empty(), "{report:#}");
+    for test in tests {
+        assert_eq!(test["verdict"], "missing_symbol", "{report:#}");
+        assert!(
+            test["message"].as_str().unwrap().contains(error),
+            "{report:#}"
+        );
+    }
+}
+
+#[test]
+fn a_global_setup_that_calls_a_function_only_head_has_is_a_missing_symbol() {
+    let repo = vitest_repo(
+        &[
+            GLOBAL_SETUP,
+            ("test/setup.test.ts", "export default () => {};\n"),
+        ],
+        &[
+            (
+                "src/f.ts",
+                "export const f = (x: number) => x + 1;\nexport const g = () => 1;\n",
+            ),
+            (
+                "test/setup.test.ts",
+                "import { g } from \"../src/f\";\n\nexport default () => {\n  g();\n};\n",
+            ),
+        ],
+    );
+
+    assert_missing_symbol(&repo, "is not a function");
+}
+
+#[test]
+fn a_global_setup_that_constructs_a_class_only_head_has_is_a_missing_symbol() {
+    let repo = vitest_repo(
+        &[
+            GLOBAL_SETUP,
+            ("test/setup.test.ts", "export default () => {};\n"),
+        ],
+        &[
+            (
+                "src/f.ts",
+                "export const f = (x: number) => x + 1;\nexport class G$ {}\n",
+            ),
+            (
+                "test/setup.test.ts",
+                "import { G$ } from \"../src/f\";\n\nexport default () => {\n  new G$();\n};\n",
+            ),
+        ],
+    );
+
+    assert_missing_symbol(&repo, "is not a constructor");
+}
+
+#[test]
+fn a_hook_that_imports_a_name_only_head_has_is_a_missing_symbol() {
+    // pytest reports a failure in each of these in another way.
+    for hook in [
+        "pytest_configure",
+        "pytest_sessionstart",
+        "pytest_collection_modifyitems",
+    ] {
+        let repo = python_repo(
+            "pytest",
+            "pytest",
+            &[
+                (
+                    "app.py",
+                    "def f(x):\n    return x + 1\n\n\ndef g():\n    return 1\n",
+                ),
+                (
+                    "conftest.py",
+                    &format!("def {hook}():\n    from app import g\n\n    g()\n"),
+                ),
+            ],
+        );
+
+        assert_missing_symbol(&repo, "cannot import name 'g'");
+    }
+}
+
+#[test]
+fn a_hook_that_fails_under_a_mutant_after_a_skipped_module_kills_nothing() {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!(
+            "[[runner]]\nkind = \"pytest\"\ncommand = [\"{}\", \"-m\", \"pytest\"]\n",
+            fixture_python()
+        ),
+    )
+    .write("app.py", "def f(x):\n    return x\n")
+    .write(
+        "conftest.py",
+        "from app import f\n\n\ndef pytest_collection_modifyitems():\n    if f(1) not in (1, 2):\n        raise RuntimeError(\"f is broken\")\n",
+    )
+    .write("test_app.py", "def test_unrelated():\n    assert 1 + 1 == 2\n")
+    .write(
+        "test_skip.py",
+        "import pytest\n\npytest.skip(\"not here\", allow_module_level=True)\n",
+    );
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app.py", "def f(x):\n    return x + 1\n");
+
+    let (_, report) = check(&repo, &["--only", "mutate"]);
+
+    let mutants = report["mutants"].as_array().unwrap();
+    assert!(!mutants.is_empty(), "{report:#}");
+    for mutant in mutants {
+        assert_ne!(mutant["outcome"], "killed", "{report:#}");
+    }
+}

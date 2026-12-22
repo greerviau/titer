@@ -57,7 +57,7 @@ All tiers run by default. `--only` selects a subset, for example `--only scan,pr
 | `missing_symbol` | The test fails on base only because a name exists only in head, or, in Rust, because it does not compile against base. It is not proof. |
 | `passes_on_base` | The test passes on base. It can still be a useful regression guard. |
 | `skipped` | The test skipped. |
-| `no_result` | Zero tests executed. |
+| `no_result` | Zero tests executed, for example because a `conftest.py` or global setup fails on base. |
 | `timeout` | titer stopped the test before it finished on base. It is not proof. |
 
 titer stops the base run after three times the head run plus 10 s. Tests that finished by then keep their verdicts, and the others get `timeout`. A pytest or vitest test counts as finished only once its own teardown has run. unittest and cargo say why a test failed only after the last test, so titer runs the finished tests once more to learn that, under the same timeout. A failure that stays unexplained is `timeout`, unless unittest marked it `FAIL`, which is an `assertion`.
@@ -79,7 +79,7 @@ Read the failure message of each proven test and check that it is the behavior t
 
 The head-green changed tests run against each mutant in parallel workers. If the change has no changed tests, the whole suite runs instead.
 
-Before any mutant, a canary raises at the top of a changed module, unless the head run's coverage (below) shows code of that module that ran from the head worktree, which shows the same thing the canary would. Just before it raises, it writes a marker file. The canary must be killed, or leave its marker: a test that imports the module inside `try` and falls back on failure swallows the raise, but the marker shows the module loaded. A canary that survives without a marker shows that the selected tests never load that module, so its mutants are `not_executed`. When that holds for every module and coverage confirms none, the worktree is not loading the code titer mutates, for example because of an editable install, and the check exits 2. Code that runs outside Node, such as vitest browser mode, cannot write the marker. A Rust module runs no code when it loads, so its canary is a `compile_error!` instead. A Go canary is a compile error too, a mistyped `var`, since writing a marker would need an `os` import that can clash with the file's own. A build that fails counts as killed.
+Before any mutant, a canary raises at the top of a changed module, unless the head run's coverage (below) shows code of that module that ran from the head worktree, which shows the same thing the canary would. Just before it raises, it writes a marker file. The canary must be killed, stop the setup before the tests with its own error, or leave its marker: a test that imports the module inside `try` and falls back on failure swallows the raise, but the marker shows the module loaded. A canary that survives without a marker shows that the selected tests never load that module, so its mutants are `not_executed`. When that holds for every module and coverage confirms none, the worktree is not loading the code titer mutates, for example because of an editable install, and the check exits 2. Code that runs outside Node, such as vitest browser mode, cannot write the marker. A Rust module runs no code when it loads, so its canary is a `compile_error!` instead. A Go canary is a compile error too, a mistyped `var`, since writing a marker would need an `os` import that can clash with the file's own. A build that fails counts as killed.
 
 When the check runs the mutate tier, the head run of the changed tests also records which lines they execute in the source files that have generated one-line mutants, with the runner's coverage tool and the repo's own command:
 
@@ -111,7 +111,7 @@ The budget is a hard deadline for mutation. A check runs one pass per runner, on
 
 titer runs mutants in an order that spreads a short budget across the change. Every changed line gets one mutant before any line gets a second. Within each of these passes, titer takes the first changed line of every changed file, then the second line of every file, and so on. titer builds this order from the mutants that still need a run, after coverage and canaries skip some, so a file whose first changed line no test runs still gets a mutant in the first round. A short budget thus spreads its runs across the changed files instead of spending them on the files that come first in path order.
 
-A mutant survives only when every selected test ran and passed. A mutant that leaves any selected target unbuildable or unlistable, or a selected test missing, gets `no_result`, unless a selected test fails. A compile or link error is never a kill.
+A mutant survives only when every selected test ran and passed. A mutant that leaves any selected target unbuildable or unlistable, or a selected test missing, gets `no_result`, unless a selected test fails. A compile or link error is never a kill, and neither is a mutant that breaks a `conftest.py`, a vitest global setup, or the unittest loader before any test runs.
 
 Agents can add their own mutants with `--mutants`. See the [CLI reference](cli.md#agent-mutants).
 

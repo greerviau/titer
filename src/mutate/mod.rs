@@ -70,6 +70,9 @@ pub struct JobResult {
     /// The mutated code did not compile. Such a mutant has no result, but a compile-error
     /// canary that fails the build shows that the build compiles its file.
     pub compile_failed: bool,
+    /// The canary's own error stopped a setup that runs before the tests. No test ran, but the
+    /// setup loads the module.
+    pub canary_in_setup: bool,
 }
 
 pub struct Mutation {
@@ -371,6 +374,7 @@ pub fn run_jobs(
                             killed_by: None,
                             duration: None,
                             compile_failed: false,
+                            canary_in_setup: false,
                         };
                         (skipped, true)
                     };
@@ -399,6 +403,7 @@ pub fn run_jobs(
                 killed_by: None,
                 duration: None,
                 compile_failed: false,
+                canary_in_setup: false,
             })
         })
         .collect()
@@ -432,6 +437,7 @@ fn run_job(
                 killed_by: None,
                 duration: None,
                 compile_failed: false,
+                canary_in_setup: false,
             };
             return (nothing, true);
         }
@@ -469,6 +475,11 @@ fn run_job(
         // A run the deadline cut short has no result, and no duration either.
         duration: (!run.past_deadline).then_some(run.duration),
         compile_failed: !run.compile_errors.is_empty(),
+        canary_in_setup: run.setup_failed()
+            && run
+                .file_errors
+                .iter()
+                .any(|e| e.failure.message.contains(operators::CANARY)),
     };
     (result, true)
 }
@@ -488,19 +499,23 @@ fn error_result(e: anyhow::Error) -> JobResult {
         killed_by: None,
         duration: None,
         compile_failed: false,
+        canary_in_setup: false,
     }
 }
 
 /// Killed when a selected test fails or the mutant breaks a selected file's import; survived
 /// when every selected test ran and passed and every selected target built; no result
-/// otherwise. A target that does not build ran none of its tests, so a pass elsewhere is
-/// not a survivor.
+/// otherwise, as when the mutant breaks a setup such as `conftest.py` and no test runs. A
+/// target that does not build ran none of its tests, so a pass elsewhere is not a survivor.
 pub fn classify(run: &TestRun, plan: &Plan, cwd: &str) -> (MutantOutcome, Option<String>) {
     if run.past_deadline {
         return (MutantOutcome::NotRun, None);
     }
     if run.timed_out {
         return (MutantOutcome::TimedOut, None);
+    }
+    if run.setup_failed() {
+        return (MutantOutcome::NoResult, None);
     }
     match plan {
         Plan::Tests(cases) => {
@@ -572,7 +587,8 @@ pub struct Canaries {
 /// Runs a canary in every module of `files` before the deadline. Returns the modules whose
 /// canary survived or did not run. When every module survived its canary, the worktrees do
 /// not load the code; the gate decides that over every runner's modules. A Rust canary is a
-/// compile error, so a build that fails counts as killed.
+/// compile error, so a build that fails counts as killed. So does a setup that the canary
+/// stops: no test ran, but the setup loaded the module.
 pub fn canaries(
     ctx: &Context,
     workers: &[Worktree],
@@ -604,13 +620,17 @@ pub fn canaries(
         return Ok(Canaries::default());
     }
     let mut results = run_jobs(ctx, workers, plans, &jobs, ctx.deadline());
-    for r in results.iter_mut().filter(|r| r.compile_failed) {
+    for r in results
+        .iter_mut()
+        .filter(|r| r.compile_failed || r.canary_in_setup)
+    {
         r.outcome = MutantOutcome::Killed;
     }
-    // A canary that survived after its marker appeared ran and was caught by a test, so the
-    // worktree does load the module.
+    // A canary whose marker appeared ran, so the worktree does load the module. A test can
+    // have caught its error, or a hook that runs before the tests can have failed with it.
     for (r, marker) in results.iter_mut().zip(&markers) {
-        if r.outcome == MutantOutcome::Survived && marker.exists() {
+        if matches!(r.outcome, MutantOutcome::Survived | MutantOutcome::NoResult) && marker.exists()
+        {
             r.outcome = MutantOutcome::Killed;
         }
     }

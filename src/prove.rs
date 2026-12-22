@@ -434,7 +434,7 @@ impl BaseRun {
     fn result_for(&self, case: &TestCase, head: &TestRun, cwd: &str) -> CaseResult {
         let result = finished(&self.run, case, head, cwd);
         if unexplained(&result)
-            && let Some(rerun) = &self.rerun
+            && let Some(rerun) = self.rerun.as_ref().filter(|r| !r.setup_failed())
             && let CaseResult::Failed(failure) = rerun.result_for(case, cwd)
         {
             return CaseResult::Failed(failure);
@@ -821,7 +821,11 @@ fn classify_base(
     cwd: &str,
 ) -> (Verdict, Option<Failure>) {
     let run = &base.run;
-    match base.result_for(case, head, cwd) {
+    let result = base.result_for(case, head, cwd);
+    if run.setup_failed() && result != CaseResult::Skipped {
+        return classify_setup(run);
+    }
+    match result {
         CaseResult::Passed => (Verdict::PassesOnBase, None),
         CaseResult::Skipped => (Verdict::Skipped, None),
         CaseResult::NotRun if run.timed_out => (
@@ -858,6 +862,29 @@ fn classify_base(
             )
         }
         CaseResult::Failed(f) => (classify_failure(&f), Some(f)),
+    }
+}
+
+/// The verdict for every test of a base run whose setup failed. No test ran, so the failure
+/// proves nothing.
+fn classify_setup(run: &TestRun) -> (Verdict, Option<Failure>) {
+    /// How vitest names an import that the module does not export.
+    static MISSING_EXPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"__vite_ssr_import_\d+__\.[\w$]+\)? is not a (function|constructor)").unwrap()
+    });
+    let failure = run.file_errors.first().map(|e| e.failure.clone());
+    match failure {
+        Some(f)
+            if classify_failure(&f) == Verdict::MissingSymbol
+                || MISSING_EXPORT.is_match(&f.message) =>
+        {
+            (Verdict::MissingSymbol, Some(f))
+        }
+        Some(f) => {
+            let message = format!("no test ran on base: {}", f.message);
+            (Verdict::NoResult, Some(Failure { message, ..f }))
+        }
+        None => (Verdict::NoResult, None),
     }
 }
 
