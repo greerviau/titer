@@ -27,6 +27,7 @@ use super::{
     CompileError, Failure, FailureKind, FileError, RunRequest, Runner, Selection, Status, TestCase,
     TestOutcome, TestRun, cwd_relative, output_tail,
 };
+use crate::lang::rust::STUB;
 use crate::lang::{self, Lang, PythonStyle, TestDef};
 use crate::process::RunOutput;
 use targets::Target;
@@ -361,9 +362,23 @@ fn read_output(
             if selected.is_some_and(|s| !s.contains_key(name)) {
                 continue;
             }
+            // A test that expects a panic passes with a stub's, which says nothing about base.
+            let status = match block.stubs.get(name) {
+                Some(stub) => Status::Failed(stub.clone()),
+                None => status.clone(),
+            };
             failed |= matches!(status, Status::Failed(_));
             run.outcomes
-                .push(outcome(case_of(name), &file, name, status.clone(), cwd));
+                .push(outcome(case_of(name), &file, name, status, cwd));
+        }
+        if let Some(name) = &block.running
+            && let Some(stub) = block.stubs.get(name)
+        {
+            failed = true;
+            let status = Status::Failed(stub.clone());
+            run.outcomes
+                .push(outcome(case_of(name), &file, name, status, cwd));
+            continue;
         }
         if block.finished || out.timed_out {
             continue;
@@ -523,6 +538,8 @@ fn crash_reason(out: &RunOutput) -> String {
 #[derive(Debug, Default)]
 struct Block {
     results: Vec<(String, Status)>,
+    /// What a stub of `lang::rust::with_stubs` printed while a test ran, by test.
+    stubs: BTreeMap<String, Failure>,
     /// A test that started and never finished.
     running: Option<String>,
     /// The binary printed its `test result:` line.
@@ -577,6 +594,27 @@ fn parse(stdout: &str) -> Vec<Block> {
         }
         if let Some(name) = &section {
             sections.entry(name.clone()).or_default().push(line);
+            continue;
+        }
+        if line.starts_with(STUB) {
+            if let Some(name) = &block.running {
+                let stub = Failure {
+                    message: line.to_string(),
+                    ..placeholder()
+                };
+                block.stubs.entry(name.clone()).or_insert(stub);
+            }
+            continue;
+        }
+        // A stub breaks the line, so the test's result is on a line of its own.
+        if matches!(line, "ok" | "FAILED")
+            && let Some(name) = block.running.take_if(|n| block.stubs.contains_key(n))
+        {
+            let status = match line {
+                "ok" => Status::Passed,
+                _ => Status::Failed(placeholder()),
+            };
+            block.results.push((name, status));
             continue;
         }
         if let Some(caps) = TEST_LINE.captures(line) {
