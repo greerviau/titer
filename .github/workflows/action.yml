@@ -53,3 +53,34 @@ jobs:
           test "$CODE" = 1
           grep -Eq '^### titer: passed for `[0-9a-f]{7}`$' "$PROVEN_SUMMARY"
           grep -Eq '^### titer: failed for `[0-9a-f]{7}`$' "$UNPROVEN_SUMMARY"
+      - name: A repo without a pin
+        run: |
+          mkdir "$RUNNER_TEMP/unpinned"
+          printf '[[runner]]\nkind = "pytest"\ncommand = ["pytest"]\n' > "$RUNNER_TEMP/unpinned/titer.toml"
+      - name: A repo without a pin cannot run
+        id: unpinned
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/unpinned
+      - name: The unpinned run exited 2, and its summary says why
+        env:
+          CODE: ${{ steps.unpinned.outputs.exit-code }}
+          SUMMARY: ${{ steps.unpinned.outputs.summary }}
+        run: |
+          test "$CODE" = 2
+          grep -q 'titer is not pinned' "$SUMMARY"
+      # The job cannot read its own log, so this runs the Action's script and reads its output.
+      - name: The unpinned run's error line says why
+        env:
+          GITHUB_OUTPUT: /dev/null
+          GITHUB_STEP_SUMMARY: /dev/null
+          TITER_BASE: ""
+          TITER_ARGS: ""
+          TITER_COMMAND: ""
+          TITER_ANNOTATIONS: "true"
+          TITER_PR_HEAD: ""
+        run: |
+          script=$(yq '.runs.steps[0].run' action.yml)
+          out=$(cd "$RUNNER_TEMP/unpinned" && bash -e -c "$script") && exit 1
+          grep -qF '::error::titer could not run the check (exit 2): titer is not pinned in package.json or pyproject.toml. Run titer init, or set the command input.' <<< "$out"

@@ -74,9 +74,13 @@ runs:
         label="${TITER_PR_HEAD:-$checked_out}"
 
         # Publishes the summary, or a short one when titer wrote none, and exits with $1.
+        # The error line repeats the short summary's reason, so the job log has it too; when
+        # titer wrote the summary, it has already printed its reasons to the log.
         finish() {
           code=$1
+          reason=""
           if [ ! -s "$summary" ]; then
+            reason=$2
             if [ -n "$label" ]; then
               printf '<!-- titer-report -->\n<!-- titer-commit: %s -->\n### titer: could not run for `%.7s`\n\n%s See the job log.\n' "$label" "$label" "$2" > "$summary"
             else
@@ -88,7 +92,7 @@ runs:
           case "$code" in
             0) exit 0 ;;
             1) echo "::error::titer: the gate failed; see the job summary"; exit 1 ;;
-            *) echo "::error::titer could not run the check (exit $code)"; exit "$code" ;;
+            *) echo "::error::titer could not run the check (exit $code)${reason:+: $reason}"; exit "$code" ;;
           esac
         }
 
