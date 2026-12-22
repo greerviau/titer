@@ -817,14 +817,29 @@ fn swap_arithmetic(op: &str) -> Option<&'static str> {
     })
 }
 
-/// Orders mutants so the first pass covers one mutant per changed line, then the rest.
+/// Orders mutants so the first pass covers one mutant per changed line, then the rest. Each
+/// pass takes the first line of every file, then the second line of every file, and so on,
+/// so a budget that ends early still reaches files late in path order.
 pub fn budget_order<T>(items: Vec<T>, key: impl Fn(&T) -> (String, u32)) -> Vec<T> {
-    let mut by_line: std::collections::BTreeMap<(String, u32), Vec<T>> = Default::default();
+    let mut by_file: std::collections::BTreeMap<String, std::collections::BTreeMap<u32, Vec<T>>> =
+        Default::default();
     for item in items {
-        by_line.entry(key(&item)).or_default().push(item);
+        let (file, line) = key(&item);
+        by_file
+            .entry(file)
+            .or_default()
+            .entry(line)
+            .or_default()
+            .push(item);
     }
-    let mut queues: Vec<std::collections::VecDeque<T>> =
-        by_line.into_values().map(Into::into).collect();
+    let mut by_rank: std::collections::BTreeMap<usize, Vec<std::collections::VecDeque<T>>> =
+        Default::default();
+    for lines in by_file.into_values() {
+        for (rank, line) in lines.into_values().enumerate() {
+            by_rank.entry(rank).or_default().push(line.into());
+        }
+    }
+    let mut queues: Vec<std::collections::VecDeque<T>> = by_rank.into_values().flatten().collect();
     let mut out = Vec::new();
     loop {
         let mut progressed = false;
@@ -1531,7 +1546,37 @@ func f(xs []int, ok bool, p *int) (int, error) {
         let items = vec![("a", 1, 'x'), ("a", 1, 'y'), ("a", 2, 'z'), ("b", 1, 'w')];
         let ordered = budget_order(items, |i| (i.0.to_string(), i.1));
         let tags: String = ordered.iter().map(|i| i.2).collect();
-        assert_eq!(tags, "xzwy");
+        assert_eq!(tags, "xwzy");
+    }
+
+    #[test]
+    fn budget_order_takes_one_per_file_before_a_files_next_line() {
+        // a has three changed lines with two mutants each; z has one line.
+        let items = vec![
+            ("a", 1, "a1x"),
+            ("a", 1, "a1y"),
+            ("a", 2, "a2x"),
+            ("a", 2, "a2y"),
+            ("a", 3, "a3x"),
+            ("a", 3, "a3y"),
+            ("z", 9, "z9x"),
+            ("z", 9, "z9y"),
+        ];
+        let ordered = budget_order(items.clone(), |i| (i.0.to_string(), i.1));
+        let tags: Vec<&str> = ordered.iter().map(|i| i.2).collect();
+        assert_eq!(
+            tags,
+            ["a1x", "z9x", "a2x", "a3x", "a1y", "z9y", "a2y", "a3y"]
+        );
+        // A budget of two runs one mutant from each file.
+        assert_eq!(&tags[..2], ["a1x", "z9x"]);
+
+        // The input order does not change which line comes when.
+        let reversed: Vec<_> = items.into_iter().rev().collect();
+        let again = budget_order(reversed, |i| (i.0.to_string(), i.1));
+        let lines: Vec<(&str, u32)> = again.iter().map(|i| (i.0, i.1)).collect();
+        let expected: Vec<(&str, u32)> = ordered.iter().map(|i| (i.0, i.1)).collect();
+        assert_eq!(lines, expected);
     }
 
     #[test]

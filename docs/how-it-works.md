@@ -103,6 +103,8 @@ Mutant outcomes are `killed`, `timed_out`, `survived`, `not_executed`, `caught_b
 
 The budget is a hard deadline for mutation. A check runs one pass per runner, one after another, and each pass counts its own budget from its start, so a runner's mutation gets the same time whether a full check or `titer check --runner` runs it. titer starts a canary, mutant, or follow-up run only when the head run's duration still fits before the deadline, and kills the process group of any run still going at the deadline. A mutant whose run the deadline stops is `not_run`, never killed, timed out, or survived. So is a mutant whose canary the deadline stops, and a survivor whose follow-up runs it stops. A mutant that reaches its own timeout first is `timed_out`. A mutant's own timeout, 3x the head run plus 10 s, covers every attempt of its run: a runner that retries without a missing test does not restart it.
 
+titer runs mutants in an order that spreads a short budget across the change. Every changed line gets one mutant before any line gets a second. Within each of these passes, titer takes the first changed line of every changed file, then the second line of every file, and so on. A budget that ends early therefore still reaches each file, whatever its path.
+
 A mutant survives only when every selected test ran and passed. A mutant that leaves any selected target unbuildable or unlistable, or a selected test missing, gets `no_result`, unless a selected test fails. A compile or link error is never a kill.
 
 Agents can add their own mutants with `--mutants`. See the [CLI reference](cli.md#agent-mutants).
