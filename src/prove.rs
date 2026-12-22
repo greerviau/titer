@@ -541,10 +541,11 @@ fn classify_base(run: &TestRun, case: &TestCase, cwd: &str) -> (Verdict, Option<
     }
 }
 
+/// pytest's messages start with the exception type.
 static MISSING_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
-        ^module\s'[^']+'\shas\sno\sattribute
+        ^(AttributeError:\s)?module\s'[^']+'\shas\sno\sattribute
         | unexpected\skeyword\sargument
         | Cannot\sfind\smodule
         | Failed\sto\s(resolve|load)\s(import|url)
@@ -627,6 +628,22 @@ mod tests {
                     "module 'app.core' has no attribute 'x'",
                 ),
                 Verdict::MissingSymbol,
+            ),
+            (
+                failure(
+                    Exception,
+                    Some("AttributeError"),
+                    "AttributeError: module 'app.core' has no attribute 'x'",
+                ),
+                Verdict::MissingSymbol,
+            ),
+            (
+                failure(
+                    Exception,
+                    Some("AttributeError"),
+                    "AttributeError: 'NoneType' object has no attribute 'x'",
+                ),
+                Verdict::Exception,
             ),
             (
                 failure(

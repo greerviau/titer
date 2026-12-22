@@ -72,6 +72,20 @@ def test_fresh():
     assert fresh() == 1
 "#;
 
+const NEW_ATTRIBUTE_TESTS: &str = r#"import app
+
+
+def test_fresh_attribute():
+    assert app.fresh() == 1
+
+
+def test_fresh_after_a_miss():
+    try:
+        {}["result"]
+    except KeyError:
+        app.fresh()
+"#;
+
 fn pytest_repo() -> Fixture {
     let repo = Fixture::new();
     repo.write(
@@ -91,7 +105,8 @@ fn pytest_repo() -> Fixture {
     repo.git(&["checkout", "-q", "-b", "fix"]);
     repo.write("app.py", APP_HEAD)
         .write("test_app.py", TESTS_HEAD)
-        .write("test_fresh.py", NEW_TESTS);
+        .write("test_fresh.py", NEW_TESTS)
+        .write("test_fresh_attribute.py", NEW_ATTRIBUTE_TESTS);
     repo
 }
 
@@ -140,6 +155,16 @@ fn prove_classifies_each_changed_pytest_test() {
             ),
             ("test_needs_db".into(), "skipped".into(), "skipped".into()),
             ("test_fresh".into(), "green".into(), "missing_symbol".into()),
+            (
+                "test_fresh_attribute".into(),
+                "green".into(),
+                "missing_symbol".into()
+            ),
+            (
+                "test_fresh_after_a_miss".into(),
+                "green".into(),
+                "missing_symbol".into()
+            ),
         ]
     );
     let tests = report["tests"].as_array().unwrap();
