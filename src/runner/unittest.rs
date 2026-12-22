@@ -72,18 +72,7 @@ pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
     args.splice(flags_at..flags_at, flags);
     let mut cmd = runner.command(req.worktree, &args);
     let start = runner.cwd_in(req.worktree).join(&config.start_dir);
-    let mut python_path = start.into_os_string();
-    let inherited = config
-        .env
-        .get("PYTHONPATH")
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PYTHONPATH"))
-        .filter(|p| !p.is_empty());
-    if let Some(rest) = inherited {
-        python_path.push(":");
-        python_path.push(rest);
-    }
-    cmd.env("PYTHONPATH", python_path);
+    cmd.env("PYTHONPATH", runner.python_path(&start));
     let out = runner.exec(cmd, req, std::time::Duration::ZERO)?;
     let mut parsed = parse(&out.stderr, &config.start_dir);
     // unittest turns only ImportError into a failed test. Any other exception while a
@@ -272,7 +261,8 @@ fn parse(stderr: &str, start_dir: &str) -> Parsed {
                             FailureKind::Exception
                         },
                         exception_type: None,
-                        message: status.to_string(),
+                        // Only a run that was stopped has no section for a failed test.
+                        message: String::new(),
                     }),
             ),
         };

@@ -6,6 +6,7 @@
 //! count. vitest also runs an `it.skip` that is selected by line, so test detection marks
 //! static skips on the [`TestCase`](super::TestCase).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,63 @@ pub fn test_id(rel: &str, line: u32) -> String {
 }
 
 pub fn run(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
-    run_with(runner, req, &["--coverage.enabled=false".to_string()])
+    run_with(runner, req, &["--coverage.enabled=false".to_string()], None)
+}
+
+/// Writes each result to a file as its test finishes. It loads into vitest through
+/// `--reporter`, beside the JSON reporter.
+const REPORTER: &str = include_str!("vitest_reporter.mjs");
+
+/// Runs the selection and keeps the results of the tests that finished when the run reaches
+/// its timeout.
+pub fn run_keeping_finished(runner: &Runner, req: &RunRequest) -> anyhow::Result<TestRun> {
+    let reporter = req
+        .scratch
+        .join(format!("vitest-reporter-{}.mjs", unique()));
+    std::fs::create_dir_all(req.scratch)?;
+    let results = reporter.with_extension("jsonl");
+    let path = Value::from(results.display().to_string());
+    std::fs::write(&reporter, format!("const RESULTS = {path};\n{REPORTER}"))?;
+    let args = [
+        "--coverage.enabled=false".to_string(),
+        format!("--reporter={}", reporter.display()),
+    ];
+    let run = run_with(runner, req, &args, Some(&results));
+    let _ = std::fs::remove_file(&reporter);
+    let _ = std::fs::remove_file(&results);
+    run
+}
+
+/// The lines of [`REPORTER`]'s file as a vitest JSON report. It leaves out a line that was
+/// cut off while it was written, and a test that has not failed but has cases that did not
+/// finish.
+fn streamed_report(lines: &str) -> String {
+    let mut unfinished: HashMap<String, (String, String)> = HashMap::new();
+    let mut finished: Vec<Value> = Vec::new();
+    // The cases of one test share its file and location.
+    let place = |entry: &Value| {
+        let result = &entry["assertionResults"][0];
+        (entry["name"].to_string(), result["location"].to_string())
+    };
+    for line in lines.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let result = &entry["assertionResults"][0];
+        let id = result["id"].to_string();
+        if result["status"] == "pending" {
+            unfinished.insert(id, place(&entry));
+        } else {
+            unfinished.remove(&id);
+            finished.push(entry);
+        }
+    }
+    let cut_off: HashSet<(String, String)> = unfinished.into_values().collect();
+    finished.retain(|entry| {
+        let status = &entry["assertionResults"][0]["status"];
+        entry["status"] == "failed" || status == "failed" || !cut_off.contains(&place(entry))
+    });
+    serde_json::json!({ "testResults": finished }).to_string()
 }
 
 /// Runs the selection with the repo's coverage provider measuring the `include` files,
@@ -41,10 +98,17 @@ pub fn run_with_coverage(
         format!("--coverage.reportsDirectory={}", reports.display()),
     ];
     args.extend(include.iter().map(|f| format!("--coverage.include={f}")));
-    run_with(runner, req, &args)
+    run_with(runner, req, &args, None)
 }
 
-fn run_with(runner: &Runner, req: &RunRequest, coverage: &[String]) -> anyhow::Result<TestRun> {
+/// Runs the selection with `extra` arguments. `streamed` is where [`REPORTER`] writes, when
+/// they load it.
+fn run_with(
+    runner: &Runner,
+    req: &RunRequest,
+    extra: &[String],
+    streamed: Option<&std::path::Path>,
+) -> anyhow::Result<TestRun> {
     let mut selectors: Vec<String> = match req.selection {
         Selection::Tests(cases) => cases.iter().map(|c| c.id.clone()).collect(),
         Selection::Files(files) => files
@@ -70,7 +134,7 @@ fn run_with(runner: &Runner, req: &RunRequest, coverage: &[String]) -> anyhow::R
             "--includeTaskLocation".to_string(),
             "--passWithNoTests".to_string(),
         ];
-        args.extend(coverage.iter().cloned());
+        args.extend(extra.iter().cloned());
         if req.fail_fast {
             args.push("--bail=1".to_string());
         }
@@ -79,10 +143,18 @@ fn run_with(runner: &Runner, req: &RunRequest, coverage: &[String]) -> anyhow::R
         args.extend(cache_flags(runner, req.worktree));
         args.extend(selectors.iter().cloned());
         let cmd = runner.command(req.worktree, &args);
+        if let Some(results) = streamed {
+            let _ = std::fs::remove_file(results);
+        }
         let out = runner.exec(cmd, req, started.elapsed())?;
         let spent = started.elapsed();
-        let json = std::fs::read_to_string(&report).unwrap_or_default();
+        let mut json = std::fs::read_to_string(&report).unwrap_or_default();
         let _ = std::fs::remove_file(&report);
+        if let Some(results) = streamed
+            && out.timed_out
+        {
+            json = streamed_report(&std::fs::read_to_string(results).unwrap_or_default());
+        }
         let text = strip_ansi(&format!("{}\n{}", out.stdout, out.stderr));
 
         // A selected line with no test, or a missing file, fails the whole run or file.

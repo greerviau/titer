@@ -54,7 +54,9 @@ All tiers run by default. `--only` selects a subset, for example `--only scan,pr
 | `passes_on_base` | The test passes on base. It can still be a useful regression guard. |
 | `skipped` | The test skipped. |
 | `no_result` | Zero tests executed. |
-| `timeout` | The test timed out. |
+| `timeout` | titer stopped the test before it finished on base. It is not proof. |
+
+titer stops the base run after three times the head run plus 10 s. Tests that finished by then keep their verdicts, and the others get `timeout`. A pytest or vitest test counts as finished only once its own teardown has run. unittest and cargo say why a test failed only after the last test, so titer runs the finished tests once more to learn that, under the same timeout. A failure that stays unexplained is `timeout`, unless unittest marked it `FAIL`, which is an `assertion`.
 
 Read the failure message of each proven test and check that it is the behavior the change targets. A test can also fail on base for an unrelated reason.
 

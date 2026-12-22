@@ -134,17 +134,12 @@ impl TestRun {
         })
     }
 
-    /// The result for one selected test. Parametrized outcomes aggregate: any failure fails
-    /// the test, and it passes only if some instance passed and none failed.
-    pub fn result_for(&self, case: &TestCase, cwd: &str) -> CaseResult {
-        if case.skip {
-            return CaseResult::Skipped;
-        }
+    /// The outcomes of one selected test: one for each of its parameters, if it has any.
+    pub fn outcomes_for(&self, case: &TestCase, cwd: &str) -> Vec<&TestOutcome> {
         let rel = cwd_relative(&case.file, cwd);
         // A reported line (vitest) identifies the test by itself, which also covers `.each`
         // tables whose titles are formatted at run time and tests that share a full name.
-        let matched: Vec<&TestOutcome> = self
-            .outcomes
+        self.outcomes
             .iter()
             .filter(|o| match (&o.id, o.line) {
                 (Some(id), _) => id == &case.id,
@@ -153,7 +148,17 @@ impl TestRun {
                     o.name == case.name && o.suite == case.suite && same_file(&o.file, &rel)
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// The result for one selected test. Parametrized outcomes aggregate: any failure fails
+    /// the test, and it passes only if some instance passed and none failed.
+    pub fn result_for(&self, case: &TestCase, cwd: &str) -> CaseResult {
+        if case.skip {
+            return CaseResult::Skipped;
+        }
+        let rel = cwd_relative(&case.file, cwd);
+        let matched = self.outcomes_for(case, cwd);
         if let Some(failure) = matched.iter().find_map(|o| match &o.status {
             Status::Failed(f) => Some(f),
             _ => None,
@@ -243,6 +248,17 @@ impl Runner {
         }
     }
 
+    /// Like [`run`](Runner::run), but a run that reaches its timeout still reports the tests
+    /// that finished. unittest and cargo leave out why a test failed.
+    pub fn run_keeping_finished(&self, req: &RunRequest) -> anyhow::Result<TestRun> {
+        match self.config.kind {
+            RunnerKind::Pytest => pytest::run_keeping_finished(self, req),
+            RunnerKind::Vitest => vitest::run_keeping_finished(self, req),
+            // Both print each status as its test finishes.
+            RunnerKind::Unittest | RunnerKind::Cargo => self.run(req),
+        }
+    }
+
     /// The repo's command, run in the runner's cwd inside the worktree, with `args` appended.
     pub(crate) fn command(&self, worktree: &Path, args: &[String]) -> Command {
         let mut cmd = self.program(worktree, &self.config.command);
@@ -279,6 +295,27 @@ impl Runner {
         } else {
             worktree.join(&self.config.cwd)
         }
+    }
+
+    /// The `PYTHONPATH` that the runner's process gets from the config or titer's own
+    /// environment.
+    pub(crate) fn inherited_python_path(&self) -> Option<std::ffi::OsString> {
+        self.config
+            .env
+            .get("PYTHONPATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PYTHONPATH"))
+    }
+
+    /// `dir` followed by the inherited `PYTHONPATH`. An empty one adds nothing, since Python
+    /// would read an empty entry as the working directory.
+    pub(crate) fn python_path(&self, dir: &Path) -> std::ffi::OsString {
+        let mut path = dir.as_os_str().to_owned();
+        if let Some(rest) = self.inherited_python_path().filter(|p| !p.is_empty()) {
+            path.push(if cfg!(windows) { ";" } else { ":" });
+            path.push(rest);
+        }
+        path
     }
 
     /// Runs one process of the request. `spent` is what its earlier processes took, so a
