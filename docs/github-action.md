@@ -59,9 +59,9 @@ The Action runs `npx --no-install titer` when `package.json` pins titer, else `u
 
 ## Job summary
 
-The job summary starts with the gate result (passed, failed, or could not run) and the evidence it rests on. Then it lists survivors, lines no test runs, and weakened tests, with links to the pull request's head commit. A survivor whose code is unchanged from base says so.
+The job summary starts with the gate result (passed, failed, or could not run), the evidence it rests on, titer's notes, and the titer version, base commit, and duration. Then it lists survivors, lines no test runs, and weakened tests, with links to the pull request's head commit. A survivor whose code is unchanged from base says so.
 
-The full test and mutant tables are collapsed. The test table shows each changed test's failure on base, so a reviewer can check that the failure is the behavior the change targets.
+The full test and mutant tables are collapsed. The test table lists unproven tests first and shows each changed test's failure on base, so a reviewer can check that the failure is the behavior the change targets. The mutant table gives one row per file for the mutants the time budget left out. Above the footer, the summary shows at most ten errors and ten notes, each cut to its first 500 characters. The rest, each line that was cut, and the detail of each error come after the footer. A comment longer than GitHub allows is cut from the end, so a cut drops table rows first. The JSON report lists every test and mutant.
 
 ## Annotations
 
