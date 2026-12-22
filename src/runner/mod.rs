@@ -99,7 +99,7 @@ pub struct CompileError {
     pub message: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TestRun {
     pub outcomes: Vec<TestOutcome>,
     pub file_errors: Vec<FileError>,

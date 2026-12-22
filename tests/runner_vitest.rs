@@ -297,3 +297,245 @@ fn an_unhandled_error_outside_tests_fails_the_selected_file() {
         "{run:?}"
     );
 }
+
+// vitest cannot select a conditional test by line and still apply its condition.
+const CONDITIONAL: &str = r#"import { describe, expect, it } from "vitest";
+
+it.skipIf(false)("runs", () => {});
+it.skipIf(true)("a (b|c) $1", () => {
+  throw new Error("skipped");
+});
+describe("suite", () => {
+  it.runIf(false).each([1, 2])("case %i", () => {
+    throw new Error("skipped");
+  });
+});
+"#;
+
+fn conditional() -> Fixture {
+    let repo = fixture();
+    repo.write("web/src/cond.test.ts", CONDITIONAL);
+    repo
+}
+
+const CONDITIONAL_FILE: &str = "web/src/cond.test.ts";
+
+#[test]
+fn a_conditional_test_is_skipped_by_its_condition() {
+    let repo = conditional();
+    let runner = runner();
+    let cases = [
+        case(&runner, CONDITIONAL_FILE, &[], "runs", 3),
+        case(&runner, CONDITIONAL_FILE, &[], "a (b|c) $1", 4),
+        case(&runner, CONDITIONAL_FILE, &["suite"], "case %i", 8),
+        case(&runner, FILE, &["outer"], "works", 13),
+    ];
+
+    // Alone and beside the others, since the others decide which tests vitest selects.
+    for selected in [&cases[..], &cases[..2]] {
+        let run = run(&repo, &runner, Selection::Tests(selected), false);
+
+        let results: Vec<CaseResult> = selected.iter().map(|c| run.result_for(c, "web")).collect();
+        let expected = [
+            CaseResult::Passed,
+            CaseResult::Skipped,
+            CaseResult::Skipped,
+            CaseResult::Passed,
+        ];
+        assert_eq!(results, expected[..selected.len()], "{run:?}");
+        assert!(run.file_errors.is_empty(), "{run:?}");
+    }
+}
+
+// Each test that is not selected changes what the selected ones read, now or in a later run,
+// and has a selected test's name or a longer one that ends in it.
+const NEIGHBORS: &str = r#"import { existsSync, writeFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+const change = () => writeFileSync("changed", "");
+const check = () => expect(existsSync("changed")).toBe(false);
+const skipped = () => { change(); throw new Error("skipped"); };
+
+it("adds", change);
+it("math adds", () => { change(); expect(1).toBe(2); });
+it("fails", () => expect(1).toBe(2));
+it.runIf(true)("adds", check);
+it.runIf(false)("adds", skipped);
+describe("math", () => {
+  it.runIf(true)("adds", check);
+  it.skipIf(true)("adds", skipped);
+});
+describe.each([[1, true], [2, false]])("case (%i)", (_, on) => {
+  it.runIf(on)("adds", on ? check : skipped);
+  describe("$1", () => { it.skipIf(!on)("subtracts", on ? check : skipped); });
+});
+it("case (2) adds", check);
+"#;
+
+#[test]
+fn only_the_selected_tests_run_beside_a_conditional_one() {
+    let repo = conditional();
+    repo.write(CONDITIONAL_FILE, NEIGHBORS);
+    let runner = runner();
+    let cases = [
+        case(&runner, CONDITIONAL_FILE, &[], "fails", 9),
+        case(&runner, CONDITIONAL_FILE, &[], "adds", 10),
+        case(&runner, CONDITIONAL_FILE, &[], "adds", 11),
+        case(&runner, CONDITIONAL_FILE, &["math"], "adds", 13),
+        case(&runner, CONDITIONAL_FILE, &["math"], "adds", 14),
+        case(&runner, CONDITIONAL_FILE, &["case (%i)"], "adds", 17),
+        case(
+            &runner,
+            CONDITIONAL_FILE,
+            &["case (%i)", "$1"],
+            "subtracts",
+            18,
+        ),
+        // vitest 5 calls the skipped test "case (2) > adds".
+        case(&runner, CONDITIONAL_FILE, &[], "case (2) adds", 20),
+        case(&runner, FILE, &["outer"], "works", 13),
+    ];
+
+    for selected in cases[1..].chunks(1).chain([&cases[..]]) {
+        let run = run(&repo, &runner, Selection::Tests(selected), false);
+
+        for case in selected {
+            let result = run.result_for(case, "web");
+            match case.line {
+                9 => assert!(matches!(result, CaseResult::Failed(_)), "{run:?}"),
+                11 | 14 => assert_eq!(result, CaseResult::Skipped, "{case:?}: {run:?}"),
+                _ => assert_eq!(result, CaseResult::Passed, "{case:?}: {run:?}"),
+            }
+        }
+        assert!(run.file_errors.is_empty(), "{run:?}");
+        assert!(!repo.path().join("web/changed").exists(), "{selected:?}");
+    }
+}
+
+const ROWS: &str = r#"import { describe, expect, it } from "vitest";
+
+describe.each([true, false])("case %s", (on) => {
+  it.runIf(on)("row", () => expect(on).toBe(true));
+});
+it("excluded", () => expect(1).toBe(2));
+it.skipIf(true)("skipped", () => expect(1).toBe(2));
+it.skipIf(false)("row", () => {});
+"#;
+
+#[test]
+fn a_name_filter_of_the_repo_stays_in_force() {
+    let mut in_command = runner();
+    in_command
+        .config
+        .command
+        .extend(["-t".into(), "row".into()]);
+    let config = "export default { test: { testNamePattern: /row/ } };\n";
+    for (runner, config) in [(runner(), config), (in_command, "export default {};\n")] {
+        let repo = conditional();
+        repo.write(CONDITIONAL_FILE, ROWS)
+            .write("web/vitest.config.mjs", config);
+        let cases = [
+            case(&runner, CONDITIONAL_FILE, &["case %s"], "row", 4),
+            case(&runner, CONDITIONAL_FILE, &[], "excluded", 6),
+            case(&runner, CONDITIONAL_FILE, &[], "row", 8),
+        ];
+
+        let run = run(&repo, &runner, Selection::Tests(&cases), false);
+
+        let results: Vec<CaseResult> = cases.iter().map(|c| run.result_for(c, "web")).collect();
+        // A second filter for the skipped case would replace the repo's, so all cases stay out.
+        let expected = [CaseResult::Skipped, CaseResult::Skipped, CaseResult::Passed];
+        assert_eq!(results, expected, "{run:?}");
+    }
+}
+
+#[test]
+fn a_condition_counts_in_every_vitest_project() {
+    let repo = conditional();
+    let test = r#"import { expect, it } from "vitest";
+it.skipIf(true)("never", () => expect(1).toBe(2));
+it.skipIf(process.env.PROJECT === "b")("in a", () => expect(process.env.PROJECT).toBe("a"));
+it.runIf(process.env.PROJECT)("in both", () => {});
+"#;
+    let project = |name: &str| {
+        format!(
+            "{{ test: {{ name: '{name}', env: {{ PROJECT: '{name}' }}, include: ['src/cond.test.ts'] }} }}"
+        )
+    };
+    // One worker, so vitest has not loaded the file for both projects when titer cancels.
+    let config = format!(
+        "export default {{ test: {{ maxWorkers: 1, projects: [{}, {}] }} }};\n",
+        project("a"),
+        project("b")
+    );
+    repo.write(CONDITIONAL_FILE, test)
+        .write("web/vitest.config.mjs", &config);
+    let runner = runner();
+    let cases = [
+        case(&runner, CONDITIONAL_FILE, &[], "never", 2),
+        case(&runner, CONDITIONAL_FILE, &[], "in a", 3),
+        case(&runner, CONDITIONAL_FILE, &[], "in both", 4),
+    ];
+
+    let run = run(&repo, &runner, Selection::Tests(&cases), false);
+
+    let results: Vec<CaseResult> = cases.iter().map(|c| run.result_for(c, "web")).collect();
+    let expected = [CaseResult::Skipped, CaseResult::Skipped, CaseResult::Passed];
+    assert_eq!(results, expected, "{run:?}");
+}
+
+#[test]
+fn a_condition_comes_from_the_selected_file_only() {
+    let repo = conditional();
+    let test = r#"import { expect, it } from "vitest";
+it.runIf(true)("runs", () => {});
+it.runIf(false)("is skipped", () => expect(1).toBe(2));
+"#;
+    let other = r#"import { it } from "vitest";
+it.skip("other", () => {});
+it("other too", () => {});
+"#;
+    // vitest matches a file argument anywhere in a path, and one worker loads this file first.
+    repo.write(CONDITIONAL_FILE, test)
+        .write("web/lib/src/cond.test.ts", other)
+        .write(
+            "web/vitest.config.mjs",
+            // An instance field hides a method that a subclass of this sequencer defines.
+            "class ByPath { sort = (files) => files.sort((a, b) => a.moduleId < b.moduleId ? -1 : 1); }\n\
+             export default { test: { maxWorkers: 1, sequence: { sequencer: ByPath } } };\n",
+        );
+    let runner = runner();
+    let cases = [
+        case(&runner, CONDITIONAL_FILE, &[], "runs", 2),
+        case(&runner, CONDITIONAL_FILE, &[], "is skipped", 3),
+    ];
+
+    let run = run(&repo, &runner, Selection::Tests(&cases), false);
+
+    let results: Vec<CaseResult> = cases.iter().map(|c| run.result_for(c, "web")).collect();
+    let expected = [CaseResult::Passed, CaseResult::Skipped];
+    assert_eq!(results, expected, "{run:?}");
+}
+
+#[test]
+fn a_shard_of_the_command_does_not_hide_a_condition() {
+    let repo = conditional();
+    let test = r#"import { expect, it } from "vitest";
+it.skipIf(true)("never", () => expect(1).toBe(2));
+"#;
+    let files = [CONDITIONAL_FILE, "web/src/other.test.ts"];
+    let mut runner = runner();
+    runner.config.command.push("--shard=2/2".into());
+    let cases = files.map(|file| {
+        repo.write(file, test);
+        case(&runner, file, &[], "never", 2)
+    });
+
+    let run = run(&repo, &runner, Selection::Tests(&cases), false);
+
+    let results = cases.each_ref().map(|c| run.result_for(c, "web"));
+    assert_eq!(
+        results,
+        [CaseResult::Skipped, CaseResult::Skipped],
+        "{run:?}"
+    );
+}

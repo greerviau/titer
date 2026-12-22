@@ -4,7 +4,10 @@
 //! vitest reports every test in a selected file. Tests outside the selection come back as
 //! "skipped", and tests that `--bail` cut off come back as "pending", so only selected lines
 //! count. vitest also runs an `it.skip` that is selected by line, so test detection marks
-//! static skips on the [`TestCase`](super::TestCase).
+//! static skips on the [`TestCase`](super::TestCase), and [`conditions`] finds the tests that
+//! a condition skips.
+
+mod conditions;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -12,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::Value;
+
+use conditions::Skipped;
 
 use super::{
     Failure, FailureKind, FileError, RunRequest, Runner, Selection, Status, TestOutcome, TestRun,
@@ -118,13 +123,26 @@ fn run_with(
         Selection::Suite => Vec::new(),
     };
     selectors.dedup();
+    // Asking vitest which tests to skip counts against the timeout too, and so does parsing
+    // between attempts.
+    let started = Instant::now();
+    let skipped = match req.selection {
+        Selection::Tests(_) => Skipped::among(runner, req, &selectors)?,
+        _ => Skipped::default(),
+    };
+    selectors.retain(|s| !skipped.selectors.contains(s));
+    if selectors.is_empty() && !skipped.selectors.is_empty() {
+        return Ok(TestRun {
+            outcomes: skipped.outcomes,
+            duration: started.elapsed(),
+            ..TestRun::default()
+        });
+    }
     let selected_lines: Option<Vec<(String, u32)>> = match req.selection {
         Selection::Tests(_) => Some(selectors.iter().filter_map(|s| split_selector(s)).collect()),
         _ => None,
     };
     let mut attempt = 0;
-    // Parsing between attempts counts against the timeout too.
-    let started = Instant::now();
     loop {
         attempt += 1;
         let report = req.scratch.join(format!("vitest-{}.json", unique()));
@@ -135,6 +153,7 @@ fn run_with(
             "--passWithNoTests".to_string(),
         ];
         args.extend(extra.iter().cloned());
+        args.extend(skipped.name_filter());
         if req.fail_fast {
             args.push("--bail=1".to_string());
         }
@@ -224,7 +243,11 @@ fn run_with(
             file_errors.dedup();
         }
         return Ok(TestRun {
-            outcomes: parsed.outcomes,
+            outcomes: skipped
+                .outcomes
+                .into_iter()
+                .chain(parsed.outcomes)
+                .collect(),
             file_errors,
             timed_out: out.timed_out,
             past_deadline: out.past_deadline,

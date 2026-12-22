@@ -1,8 +1,10 @@
 //! TypeScript, TSX, and JavaScript: tests, functions, and other structure.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
-use super::{FunctionDef, TestDef, children, end_line_of, line_of, text};
+use super::{FunctionDef, Lang, TestDef, children, end_line_of, line_of, text};
 
 /// What a call's callee says about it: `describe.skip(...)`, `it.each([...])(...)`.
 #[derive(Debug)]
@@ -34,6 +36,27 @@ const SUITE_ROOTS: &[&str] = &["describe", "suite", "xdescribe", "fdescribe", "c
 
 fn is_static_skip(c: &Callee) -> bool {
     c.root.starts_with('x') || c.modifiers.iter().any(|m| m == "skip" || m == "todo")
+}
+
+/// The lines vitest reports for the tests that a condition can skip: `it.skipIf(cond)` and
+/// `it.runIf(cond)`.
+pub fn conditional_test_lines(lang: Lang, source: &str) -> HashSet<u32> {
+    let Some(tree) = lang.parse(source) else {
+        return HashSet::new();
+    };
+    super::refs::preorder(tree.root_node())
+        .into_iter()
+        .filter(|n| n.kind() == "call_expression")
+        .filter_map(|call| {
+            let func = call.child_by_field_name("function")?;
+            let callee = callee(func, source)?;
+            let conditional = callee
+                .modifiers
+                .iter()
+                .any(|m| m == "skipIf" || m == "runIf");
+            (conditional && TEST_ROOTS.contains(&callee.root.as_str())).then(|| reported_line(func))
+        })
+        .collect()
 }
 
 /// The test or suite title: the string's contents, or the expression's source.
@@ -198,6 +221,7 @@ pub fn find_functions(
 mod tests {
     use super::super::PythonStyle;
     use super::super::{Lang, find_functions, find_tests};
+    use super::conditional_test_lines;
 
     const SOURCE: &str = r#"import { describe, it, test, expect } from "vitest";
 import { add } from "./math";
@@ -259,6 +283,25 @@ it.todo("someday");
                 "someday 27-27 at 27 skip",
             ]
         );
+    }
+
+    #[test]
+    fn finds_the_lines_of_tests_with_a_condition() {
+        let source = r#"it("plain", () => { check(it); });
+it.skipIf(a())("one", () => {});
+test.runIf(b).each([1])("two %i", () => {});
+test.each([1]).skipIf(b)("three %i", () => {});
+it.concurrent.runIf(
+  b,
+)("four", () => {});
+describe.skipIf(c)("suite", () => { it("five", () => {}); });
+"#;
+        let mut lines: Vec<u32> = conditional_test_lines(Lang::TypeScript, source)
+            .into_iter()
+            .collect();
+        lines.sort();
+        // vitest reports the end of a curried callee.
+        assert_eq!(lines, vec![2, 3, 4, 5, 7]);
     }
 
     #[test]
