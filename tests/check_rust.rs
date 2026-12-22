@@ -648,6 +648,42 @@ fn a_test_module_that_does_not_compile_on_base_leaves_other_files_their_verdicts
 }
 
 #[test]
+fn a_test_in_a_module_file_that_base_lacks_is_a_missing_symbol() {
+    let repo = prove_repo(
+        &[("src/lib.rs", "pub mod a;\n"), ("src/a.rs", ADD_BASE)],
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", ADD_HEAD),
+            (
+                "src/b.rs",
+                "pub fn double(x: i32) -> i32 {\n    x * 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        assert_eq!(super::double(3), 6);\n    }\n}\n",
+            ),
+        ],
+    );
+
+    let output = repo.titer(&["check", "--json", "--only", "prove"]);
+
+    let report = stdout_json(&output);
+    assert_schema_valid(&report);
+    let verdicts = strings(&report, "tests", &["id", "verdict"]);
+    assert!(
+        verdicts.contains(&"src/a.rs::tests::adds assertion".to_string()),
+        "{report:#}"
+    );
+    let test = report["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "src/b.rs::tests::doubles")
+        .unwrap_or_else(|| panic!("{report:#}"));
+    assert_eq!(test["verdict"], "missing_symbol", "{report:#}");
+    assert_eq!(
+        test["message"], "src/b.rs does not exist on base",
+        "{report:#}"
+    );
+}
+
+#[test]
 fn a_build_error_outside_test_code_gives_every_test_the_compiler_message() {
     let repo = prove_repo(
         &[

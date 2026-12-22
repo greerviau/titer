@@ -534,7 +534,7 @@
         },
         {
           "const": "missing_symbol",
-          "description": "Fails on base because a name exists only in head, or does not compile against base. Not proof.",
+          "description": "Fails on base because a name exists only in head, or does not compile against base, or\nits Rust source file exists only in head. Not proof.",
           "type": "string"
         },
         {

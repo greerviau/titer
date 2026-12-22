@@ -54,7 +54,7 @@ All tiers run by default. `--only` selects a subset, for example `--only scan,pr
 |---|---|
 | `assertion` | The test fails on base with an assertion. The gate counts this as proof. |
 | `exception` | The test fails on base with an exception from the code under test. The gate counts this as proof. |
-| `missing_symbol` | The test fails on base only because a name exists only in head, or, in Rust, because it does not compile against base. It is not proof. |
+| `missing_symbol` | The test fails on base only because a name exists only in head, or, in Rust, because it does not compile against base or its source file does not exist there. It is not proof. |
 | `passes_on_base` | The test passes on base. It can still be a useful regression guard. |
 | `skipped` | The test skipped. |
 | `no_result` | Zero tests executed, for example because a `conftest.py` or global setup fails on base. |
@@ -131,7 +131,7 @@ Rust keeps unit tests in the source file they test. titer reads `#[cfg(test)]` i
 
 - A changed test inside a source file is a changed test. `#[cfg_attr(condition, test)]` also marks a test.
 - Test code is never mutated, and a change that edits only test code does not touch source. Code that shares a line with test code is still source.
-- `prove` keeps base's source code and replaces its test items with head's. It rebuilds each module in head's item order: items both sides have keep base's text, items only base has stay, test items come from head, and other items only head has are left out. So every test sees the `macro_rules!` definitions it sees in head. A test module inside a module that base lacks goes into an empty module of that name. A file that cargo compiles only as test code, such as one under `#[cfg(test)] mod unit;` or `#![cfg(test)]`, goes onto base whole.
+- `prove` keeps base's source code and replaces its test items with head's. It rebuilds each module in head's item order: items both sides have keep base's text, items only base has stay, test items come from head, and other items only head has are left out. So every test sees the `macro_rules!` definitions it sees in head. A test module inside a module that base lacks goes into an empty module of that name. A file that cargo compiles only as test code, such as one under `#[cfg(test)] mod unit;` or `#![cfg(test)]`, goes onto base whole. A test in any other source file that base lacks gets `missing_symbol` without running, since base has no file to put it in.
 
 titer asks `cargo metadata` for packages and targets, and maps each file to the targets that compile it by following `mod` declarations, including `#[path]`, from each target's root. A module that several targets declare, such as `tests/common/mod.rs`, belongs to each of them. It lists each target's tests and selects exact names; a test that a macro such as `rstest` expands into cases selects every case.
 
