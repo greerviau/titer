@@ -612,10 +612,11 @@ fn exec_under_an_audit_hook_that_denies_writes_still_kills() {
     assert_eq!(killed, on_line(&without, 2), "{report:#}");
 }
 
-#[test]
-fn mutants_left_after_coverage_still_rotate_across_files() {
-    // z1 is the first changed line of z.py, and no test runs it. Its mutants are skipped,
-    // so z.py's next line must take its place in the first round.
+/// A check of a.py and z.py with a test file whose body is `test`, run on one worker. z1 is
+/// the first changed line of z.py, and no test runs it, so coverage skips its mutants. Gives
+/// the report and the functions whose changed line each pytest process found mutated, and
+/// checks that the check exits with `code`.
+fn rotation_check(test: &str, code: i32) -> (Value, Vec<String>) {
     let repo = Fixture::new();
     let log = repo.scratch().join("runs.log");
     let lines = [
@@ -624,7 +625,6 @@ fn mutants_left_after_coverage_still_rotate_across_files() {
         ("z.py", "    return x + 3\n", "z1"),
         ("z.py", "    return x + 4\n", "z2"),
     ];
-    // Each pytest process logs the function whose changed line a mutant replaced.
     let checks: String = lines
         .iter()
         .map(|(file, text, name)| {
@@ -660,10 +660,7 @@ fn mutants_left_after_coverage_still_rotate_across_files() {
         "z.py",
         "def z1(x):\n    return x + 3\n\n\ndef z2(x):\n    return x + 4\n",
     )
-    .write(
-        "test_all.py",
-        "from a import a1, a2\nfrom z import z2\n\n\ndef test_all():\n    assert a1(0) == 1\n    assert a2(0) == 2\n    assert z2(0) == 4\n",
-    );
+    .write("test_all.py", test);
 
     let output = repo.titer(&[
         "check",
@@ -676,16 +673,40 @@ fn mutants_left_after_coverage_still_rotate_across_files() {
         "1",
     ]);
     let report = stdout_json(&output);
-    assert_eq!(output.status.code(), Some(0), "{report:#}");
-    assert!(
-        on_line(&report, 2)
-            .iter()
-            .filter(|o| o.0 == "not_executed")
-            .count()
-            > 0,
-        "{report:#}"
-    );
+    assert_eq!(output.status.code(), Some(code), "{report:#}");
+    let skipped = report["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["file"] == "z.py" && m["line"] == 2)
+        .all(|m| m["outcome"] == "not_executed" && m["duration_ms"].is_null());
+    assert!(skipped, "{report:#}");
     let runs = std::fs::read_to_string(&log).unwrap();
-    let order: Vec<&str> = runs.lines().take(3).collect();
-    assert_eq!(order, ["a1", "z2", "a2"], "{runs}\n{report:#}");
+    (report, runs.lines().map(str::to_string).collect())
+}
+
+#[test]
+fn mutants_left_after_coverage_still_rotate_across_files() {
+    let (report, runs) = rotation_check(
+        "from a import a1, a2\nfrom z import z2\n\n\ndef test_all():\n    assert a1(0) == 1\n    assert a2(0) == 2\n    assert z2(0) == 4\n",
+        0,
+    );
+    assert_eq!(runs[..3], ["a1", "z2", "a2"], "{runs:?}\n{report:#}");
+}
+
+#[test]
+fn survivor_reruns_still_rotate_across_files() {
+    // The test checks nothing, so every mutant survives and is rerun against the changed
+    // test files after the first runs.
+    let (report, runs) = rotation_check(
+        "from a import a1, a2\nfrom z import z2\n\n\ndef test_all():\n    a1(0)\n    a2(0)\n    z2(0)\n",
+        1,
+    );
+    let first = runs.len() / 2;
+    assert_eq!(runs[..3], ["a1", "z2", "a2"], "{runs:?}\n{report:#}");
+    assert_eq!(
+        runs[first..first + 3],
+        ["a1", "z2", "a2"],
+        "{runs:?}\n{report:#}"
+    );
 }

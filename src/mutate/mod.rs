@@ -866,10 +866,13 @@ fn follow_up(
     deadline: Deadline,
 ) -> anyhow::Result<Vec<String>> {
     let mut warnings = Vec::new();
+    // In budget order of the survivors alone, so sentinels and reruns rotate across files
+    // as the first runs did.
     let survivors = |mutants: &[Mutant]| -> Vec<usize> {
-        (0..mutants.len())
+        let survived = (0..mutants.len())
             .filter(|i| mutants[*i].outcome == MutantOutcome::Survived)
-            .collect()
+            .collect();
+        operators::budget_order(survived, |i| (mutants[*i].file.clone(), mutants[*i].line))
     };
     // One sentinel per surviving line.
     let mut lines: Vec<(usize, String, u32)> = Vec::new();
