@@ -18,6 +18,9 @@ pub const COMMENT_MARKER: &str = "<!-- titer-report -->";
 /// Items listed before the rest move into a collapsed section.
 const SHOWN: usize = 10;
 
+/// The longest note or gate error line the top of the summary shows.
+const NOTE_CHARS: usize = 500;
+
 /// The longest base failure the changed tests table shows.
 const FAILURE_CHARS: usize = 200;
 
@@ -61,7 +64,9 @@ pub fn markdown(report: &Report, link_base: Option<&str>, commit: Option<&str>) 
     let link = |file: &str, line: u32| location(file, line, link_base);
     let mut out = String::new();
     let _ = writeln!(out, "{COMMENT_MARKER}");
-    let commit = commit.filter(|c| c.chars().all(|ch| ch.is_ascii_hexdigit()) && !c.is_empty());
+    // A SHA-1 or SHA-256 object name, so a bad value cannot fill the top of the summary.
+    let commit = commit
+        .filter(|c| (1..=64).contains(&c.len()) && c.chars().all(|ch| ch.is_ascii_hexdigit()));
     if let Some(sha) = commit {
         let _ = writeln!(out, "<!-- titer-commit: {sha} -->");
     }
@@ -76,17 +81,66 @@ pub fn markdown(report: &Report, link_base: Option<&str>, commit: Option<&str>) 
         }
     }
 
-    if report.gate.status == GateStatus::Error {
-        for reason in &report.gate.reasons {
-            let _ = writeln!(out, "> {}", one_line(reason));
-            if let Some((_, rest)) = reason.split_once('\n') {
-                let _ = writeln!(out, "\n{}\n", code_block(rest));
-            }
+    // Everything above the footer has a bounded size, and the lists, tables, and error
+    // details below it do not, so a comment cut to fit still has the notes and the footer.
+    let errors = report.gate.status == GateStatus::Error;
+    if errors {
+        for reason in report.gate.reasons.iter().take(SHOWN) {
+            let _ = writeln!(out, "> {}", first_line(reason));
+        }
+        if report.gate.reasons.len() > SHOWN {
+            let more = report.gate.reasons.len() - SHOWN;
+            let _ = writeln!(out, "> {more} more errors are listed below.");
         }
         out.push('\n');
     }
     for line in tally(report) {
         let _ = writeln!(out, "- {line}");
+    }
+    for w in report.warnings.iter().take(SHOWN) {
+        let _ = writeln!(out, "\n> Note: {}", first_line(w));
+    }
+    let base = report
+        .base_sha
+        .as_deref()
+        .map(|s| &s[..s.len().min(7)])
+        .unwrap_or("?");
+    let _ = writeln!(
+        out,
+        "\n<sub>titer {} against `{base}` in {:.0} s. A test that fails on base detects a difference from base, not necessarily the intended one. A caught mutant is an edit to a changed line that makes a changed test fail.</sub>",
+        report.titer_version,
+        report.timing.total_ms as f64 / 1000.0
+    );
+    // Notes past the first ten, and notes cut short above, in full.
+    let more: Vec<&String> = report
+        .warnings
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| *i >= SHOWN || is_cut(w))
+        .map(|(_, w)| w)
+        .collect();
+    if !more.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n<details><summary>More notes ({})</summary>",
+            more.len()
+        );
+        for w in more {
+            let _ = writeln!(out, "\n> Note: {}", one_line(w));
+        }
+        out.push_str("\n</details>\n");
+    }
+    if errors {
+        for (i, reason) in report.gate.reasons.iter().enumerate() {
+            let rest = reason.split_once('\n').map(|(_, rest)| rest);
+            if i < SHOWN && rest.is_none() && !is_cut(reason) {
+                continue;
+            }
+            let _ = writeln!(out, "\n{}", one_line(reason));
+            if let Some(rest) = rest {
+                let _ = writeln!(out, "\n{}", code_block(rest));
+            }
+        }
     }
 
     let red: Vec<_> = report
@@ -189,7 +243,10 @@ pub fn markdown(report: &Report, link_base: Option<&str>, commit: Option<&str>) 
             out,
             "| Result on base | Test | Where | Failure on base |\n|---|---|---|---|"
         );
-        for t in &report.tests {
+        // Unproven tests first: a cut drops the proven rows, which need the least attention.
+        let mut tests: Vec<&TestResult> = report.tests.iter().collect();
+        tests.sort_by_key(|t| t.verdict.is_some_and(Verdict::is_proof));
+        for t in &tests {
             let verdict = match (t.head, t.verdict) {
                 (HeadStatus::Red, _) => "fails on head".to_string(),
                 (_, Some(v)) => verdict_name(v).to_string(),
@@ -206,8 +263,7 @@ pub fn markdown(report: &Report, link_base: Option<&str>, commit: Option<&str>) 
                 link(&t.file, t.line)
             );
         }
-        let cut: Vec<_> = report
-            .tests
+        let cut: Vec<_> = tests
             .iter()
             .filter(|t| t.head == HeadStatus::Green)
             .filter_map(|t| t.message.as_deref().map(|m| (t, m)))
@@ -229,7 +285,13 @@ pub fn markdown(report: &Report, link_base: Option<&str>, commit: Option<&str>) 
             report.mutants.len()
         );
         let _ = writeln!(out, "| Outcome | Where | Edit |\n|---|---|---|");
+        // A row for each mutant the budget left out says nothing a count per file does not.
+        let mut not_run: BTreeMap<&str, usize> = BTreeMap::new();
         for m in &report.mutants {
+            if m.outcome == MutantOutcome::NotRun {
+                *not_run.entry(&m.file).or_default() += 1;
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "| {} | {} | {} to {} |",
@@ -237,6 +299,15 @@ pub fn markdown(report: &Report, link_base: Option<&str>, commit: Option<&str>) 
                 link(&m.file, m.line),
                 cell(&code(&m.original)),
                 cell(&code(&m.replacement))
+            );
+        }
+        for (file, n) in not_run {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {n} mutant{} |",
+                outcome_name(MutantOutcome::NotRun),
+                file_link(file, link_base),
+                plural(n)
             );
         }
         out.push_str("\n</details>\n");
@@ -260,20 +331,6 @@ pub fn markdown(report: &Report, link_base: Option<&str>, commit: Option<&str>) 
         }
         out.push_str("\n</details>\n");
     }
-    for w in &report.warnings {
-        let _ = writeln!(out, "\n> Note: {}", one_line(w));
-    }
-    let base = report
-        .base_sha
-        .as_deref()
-        .map(|s| &s[..s.len().min(7)])
-        .unwrap_or("?");
-    let _ = writeln!(
-        out,
-        "\n<sub>titer {} against `{base}` in {:.0} s. A test that fails on base detects a difference from base, not necessarily the intended one. A caught mutant is an edit to a changed line that makes a changed test fail.</sub>",
-        report.titer_version,
-        report.timing.total_ms as f64 / 1000.0
-    );
     out
 }
 
@@ -343,7 +400,11 @@ fn headline(report: &Report) -> (&'static str, String) {
         GateStatus::Pass
             if !report.tiers.contains(&Tier::Prove) && !report.tiers.contains(&Tier::Mutate) =>
         {
-            let tiers: Vec<&str> = report.tiers.iter().map(|t| t.name()).collect();
+            let tiers: Vec<&str> = Tier::ALL
+                .iter()
+                .filter(|t| report.tiers.contains(t))
+                .map(|t| t.name())
+                .collect();
             (
                 "passed",
                 format!(
@@ -512,6 +573,19 @@ fn one_line(text: &str) -> String {
     escape(text.lines().next().unwrap_or_default().trim())
 }
 
+/// [`one_line`], cut to [`NOTE_CHARS`].
+fn first_line(text: &str) -> String {
+    escape(&brief(text.lines().next().unwrap_or_default(), NOTE_CHARS))
+}
+
+/// Whether [`first_line`] cuts this text's first line short.
+fn is_cut(text: &str) -> bool {
+    one_row(text.lines().next().unwrap_or_default())
+        .chars()
+        .count()
+        > NOTE_CHARS
+}
+
 /// Text with Markdown's inline syntax and table pipes escaped, on one line.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -591,16 +665,21 @@ fn cell(markdown: &str) -> String {
 fn location(file: &str, line: u32, link_base: Option<&str>) -> String {
     let label = escape(&format!("{file}:{line}"));
     match link_base {
-        Some(base) => {
-            let path: Vec<String> = file.split('/').map(percent_encode).collect();
-            format!(
-                "[{label}]({}/{}#L{line})",
-                base.trim_end_matches('/'),
-                path.join("/")
-            )
-        }
+        Some(base) => format!("[{label}]({}#L{line})", file_url(base, file)),
         None => label,
     }
+}
+
+fn file_link(file: &str, link_base: Option<&str>) -> String {
+    match link_base {
+        Some(base) => format!("[{}]({})", escape(file), file_url(base, file)),
+        None => escape(file),
+    }
+}
+
+fn file_url(base: &str, file: &str) -> String {
+    let path: Vec<String> = file.split('/').map(percent_encode).collect();
+    format!("{}/{}", base.trim_end_matches('/'), path.join("/"))
 }
 
 fn percent_encode(segment: &str) -> String {
@@ -793,6 +872,137 @@ mod tests {
         assert_eq!(text.matches("- [app.py:9]").count(), 1, "{text}");
         assert!(text.contains("skip added `test_low`: adds skip"), "{text}");
         assert!(text.contains("against `0123456`"), "{text}");
+    }
+
+    #[test]
+    fn notes_and_the_footer_come_before_anything_a_comment_cut_can_drop() {
+        let mut r = report();
+        r.warnings = vec!["the base run timed out".into()];
+        let text = markdown(&r, None, None);
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("no {needle:?} in {text}"))
+        };
+        let footer = at("<sub>titer ");
+        assert!(at("> Note: the base run timed out") < footer, "{text}");
+        for later in [
+            "**Survivors.**",
+            "**Not executed.**",
+            "**Weakened tests.**",
+            "<details><summary>Changed tests",
+            "<details><summary>All mutants",
+        ] {
+            assert!(footer < at(later), "{later:?} before the footer in {text}");
+        }
+    }
+
+    #[test]
+    fn a_long_gate_error_and_many_notes_leave_the_footer_near_the_top() {
+        let mut r = report();
+        r.gate.status = GateStatus::Error;
+        r.gate.reasons = (0..900).map(|i| format!("error {i}")).collect();
+        r.gate.reasons[0] = format!("the runner failed\n{}", "traceback line\n".repeat(5000));
+        let long_error = format!("canary {}", "y".repeat(5000));
+        r.gate.reasons[1] = long_error.clone();
+        r.warnings = (0..25).map(|i| format!("note {i}")).collect();
+        let long_note = format!("long {}", "x".repeat(5000));
+        r.warnings[0] = long_note.clone();
+        let text = markdown(&r, None, None);
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("no {needle:?} in {text}"))
+        };
+        let footer = at("<sub>titer ");
+        assert!(footer < 10_000, "footer at {footer}");
+        assert!(at("> the runner failed") < footer, "{text}");
+        assert!(footer < at("traceback line"), "{text}");
+        assert!(at("> error 9\n") < footer, "{text}");
+        assert!(at("> 890 more errors are listed below.") < footer, "{text}");
+        assert!(footer < at("\nerror 899\n"), "{text}");
+        assert!(at("> Note: note 9") < footer, "{text}");
+        assert!(
+            footer < at("<details><summary>More notes (16)</summary>"),
+            "{text}"
+        );
+        assert!(footer < at("> Note: note 24"), "{text}");
+        // A line cut at the top is whole below the footer.
+        assert!(at("> Note: long xxx") < footer, "{text}");
+        assert!(footer < at(&format!("> Note: {long_note}\n")), "{text}");
+        assert!(at("> canary yyy") < footer, "{text}");
+        assert!(footer < at(&format!("\n{long_error}\n")), "{text}");
+    }
+
+    #[test]
+    fn a_commit_that_is_not_a_sha_is_left_out() {
+        let text = markdown(&report(), None, Some(&"0".repeat(60_000)));
+        assert!(!text.contains("titer-commit"), "{text}");
+        assert!(text.contains("### titer: passed\n"), "{text}");
+    }
+
+    #[test]
+    fn the_headline_names_each_tier_that_ran_once() {
+        let mut r = report();
+        r.tests.clear();
+        r.mutants.clear();
+        r.tiers = vec![Tier::Scan; 7000];
+        let text = markdown(&r, None, None);
+        assert!(
+            text.contains("Only scan ran, so this check says nothing"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn mutants_past_the_budget_are_one_row_per_file() {
+        let mut r = report();
+        let mutant = r.mutants[0].clone();
+        let not_run = |file: &str, line| Mutant {
+            file: file.into(),
+            line,
+            outcome: MutantOutcome::NotRun,
+            ..mutant.clone()
+        };
+        r.mutants.extend([
+            not_run("app.py", 3),
+            not_run("lib.py", 1),
+            not_run("app.py", 7),
+        ]);
+        let text = markdown(&r, Some("https://github.com/o/r/blob/abc"), None);
+        assert!(
+            text.contains("<details><summary>All mutants (7)</summary>"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "| not run | [app.py](https://github.com/o/r/blob/abc/app.py) | 2 mutants |"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "| not run | [lib.py](https://github.com/o/r/blob/abc/lib.py) | 1 mutant |"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("| not run |").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn unproven_tests_come_before_proven_ones() {
+        let mut r = report();
+        let first = r.tests[0].clone();
+        r.tests.push(TestResult {
+            name: "test_guard".into(),
+            verdict: Some(Verdict::PassesOnBase),
+            message: None,
+            ..first
+        });
+        let text = markdown(&r, None, None);
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(
+            at("| passes | test\\_guard |") < at("| fails (assertion) | test\\_high |"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -470,10 +470,13 @@ fn the_comment_shows_the_whole_error() {
     ]);
 
     let text = std::fs::read_to_string(&comment).unwrap();
-    assert!(
-        text.contains("> runner \"pytest\" failed on head and reported no test results:\n\n```\n"),
-        "{text}"
-    );
+    let reason = "runner \"pytest\" failed on head and reported no test results:";
+    assert!(text.contains(&format!("> {reason}\n")), "{text}");
+    // The details go below the footer, so a comment cut to fit keeps the footer.
+    let details = text
+        .find(&format!("\n{reason}\n\n```\n"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(text.find("<sub>titer ").unwrap() < details, "{text}");
     assert!(text.contains("unrecognized arguments: --nope"), "{text}");
 }
 
