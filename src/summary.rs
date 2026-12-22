@@ -1,13 +1,15 @@
 //! Human-facing renderings of a report for CI: a Markdown summary for a job summary or a pull
 //! request comment, and GitHub workflow commands that annotate lines in the diff.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
 
 use crate::report::{
-    Finding, FindingKind, GateStatus, HeadStatus, Mutant, MutantOutcome, Report, Tier, Verdict,
+    Finding, FindingKind, GateStatus, HeadStatus, Mutant, MutantOutcome, Report, TestResult, Tier,
+    Verdict,
 };
 
 /// The marker that identifies titer's pull request comment, so the Action updates one comment.
@@ -389,20 +391,13 @@ fn tally(report: &Report) -> Vec<String> {
     let mut out = Vec::new();
     let ran = |t| report.tiers.contains(&t);
     if ran(Tier::Prove) && !report.tests.is_empty() {
-        let count = |v: Verdict| report.tests.iter().filter(|t| t.verdict == Some(v)).count();
-        let proof = count(Verdict::Assertion) + count(Verdict::Exception);
-        let mut parts = vec![format!("{proof} of {} fail on base", report.tests.len())];
-        for (v, label) in [
-            (Verdict::PassesOnBase, "pass on base"),
-            (Verdict::MissingSymbol, "need code only head has"),
-            (Verdict::Skipped, "skipped"),
-            (Verdict::NoResult, "did not run"),
-        ] {
-            let n = count(v);
-            if n > 0 {
-                parts.push(format!("{n} {label}"));
-            }
+        let mut counts: BTreeMap<(u8, &str), usize> = BTreeMap::new();
+        for t in &report.tests {
+            *counts.entry(tally_bucket(t)).or_default() += 1;
         }
+        let proof = counts.remove(&(0, "fail on base")).unwrap_or(0);
+        let mut parts = vec![format!("{proof} of {} fail on base", report.tests.len())];
+        parts.extend(counts.iter().map(|((_, label), n)| format!("{n} {label}")));
         out.push(format!("Changed tests: {}.", parts.join(", ")));
     }
     if ran(Tier::Mutate) && !report.mutants.is_empty() {
@@ -429,6 +424,23 @@ fn tally(report: &Report) -> Vec<String> {
         out.push(format!("Weakened tests: {}.", report.findings.len()));
     }
     out
+}
+
+/// Where a changed test counts on the "Changed tests" line, and the order of its label. The
+/// match has no catch-all, so every test lands in one bucket and the counts add up.
+fn tally_bucket(test: &TestResult) -> (u8, &'static str) {
+    match (test.verdict, test.head) {
+        (Some(Verdict::Assertion | Verdict::Exception), _) => (0, "fail on base"),
+        (Some(Verdict::PassesOnBase), _) => (1, "pass on base"),
+        (Some(Verdict::MissingSymbol), _) => (2, "need code only head has"),
+        (Some(Verdict::Skipped), _) => (3, "skipped"),
+        (Some(Verdict::NoResult), _) => (4, "did not run"),
+        (Some(Verdict::Timeout), _) => (5, "timed out on base"),
+        (None, HeadStatus::Red) => (6, "failed on head"),
+        (None, HeadStatus::Green | HeadStatus::Skipped | HeadStatus::NoResult) => {
+            (7, "without a verdict")
+        }
+    }
 }
 
 fn detected(report: &Report) -> usize {
@@ -713,7 +725,7 @@ fn command(level: &str, file: &str, line: u32, title: &str, message: &str) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{MutantSource, Operator, TestResult};
+    use crate::report::{MutantSource, Operator};
 
     fn report() -> Report {
         let mut r = Report::new();
@@ -781,6 +793,29 @@ mod tests {
         assert_eq!(text.matches("- [app.py:9]").count(), 1, "{text}");
         assert!(text.contains("skip added `test_low`: adds skip"), "{text}");
         assert!(text.contains("against `0123456`"), "{text}");
+    }
+
+    #[test]
+    fn the_changed_test_counts_add_up_with_timeouts_and_head_failures() {
+        let mut r = report();
+        let first = r.tests[0].clone();
+        let test = |head, verdict| TestResult {
+            head,
+            verdict,
+            ..first.clone()
+        };
+        r.tests.extend([
+            test(HeadStatus::Green, Some(Verdict::Timeout)),
+            test(HeadStatus::Green, Some(Verdict::Timeout)),
+            test(HeadStatus::Red, None),
+        ]);
+        let text = markdown(&r, None, None);
+        assert!(
+            text.contains(
+                "- Changed tests: 1 of 4 fail on base, 2 timed out on base, 1 failed on head."
+            ),
+            "{text}"
+        );
     }
 
     #[test]
