@@ -41,7 +41,7 @@ The Action runs `npx --no-install titer` when `package.json` pins titer, else `u
 
 | Input | Default | Meaning |
 |---|---|---|
-| `base` | the pull request's base branch | The base ref. |
+| `base` | the pull request's base branch, which for a layer of a stack is the layer below | The base ref. |
 | `args` | none | Extra arguments for `titer check`, such as `--budget 90s`. |
 | `working-directory` | `.` | The repo root, where `titer.toml` is. |
 | `annotations` | `true` | Annotates survivors, weakened tests, and lines no test runs in the diff. |

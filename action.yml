@@ -56,7 +56,10 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
-        TITER_BASE: ${{ inputs.base || (github.base_ref && format('origin/{0}', github.base_ref)) || '' }}
+        # The pull request's own base. For a layer of a GitHub stack, github.base_ref names
+        # the branch the whole stack targets, so titer would check the layers below again. It
+        # stays as the fallback for a payload without pull_request.
+        TITER_BASE: ${{ inputs.base || (github.event.pull_request.base.ref && format('origin/{0}', github.event.pull_request.base.ref)) || (github.base_ref && format('origin/{0}', github.base_ref)) || '' }}
         TITER_ARGS: ${{ inputs.args }}
         TITER_COMMAND: ${{ inputs.command }}
         TITER_ANNOTATIONS: ${{ inputs.annotations }}

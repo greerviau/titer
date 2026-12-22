@@ -40,7 +40,6 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          base: origin/${{ github.base_ref }}
           command: ${{ github.workspace }}/target/release/titer
           # Every worktree starts with a cold cargo build, so the default budget ends
           # before the first mutant starts.
