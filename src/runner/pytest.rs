@@ -1,6 +1,7 @@
 //! pytest: select by node id, parse `--junitxml`.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -48,6 +49,10 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
         Selection::Suite => Vec::new(),
     };
     selectors.dedup();
+    // pytest reports absolute paths under the real path of its working directory.
+    let real = |path: PathBuf| path.canonicalize().unwrap_or(path);
+    let cwd = real(runner.cwd_in(req.worktree));
+    let worktree = real(req.worktree.to_path_buf());
     let mut file_errors: Vec<FileError> = Vec::new();
     let mut attempt = 0;
     // Parsing between attempts counts against the timeout too.
@@ -61,7 +66,11 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
             "-o".to_string(),
             "junit_family=xunit1".to_string(),
             format!("--junitxml={}", junit.display()),
-            "-q".to_string(),
+            // The report's paths are relative to rootdir, which pytest prints in its header
+            // unless the command or the config makes it quiet.
+            "--verbosity=0".to_string(),
+            // A prefix from the config would look like a part of the tests' paths.
+            "--junit-prefix=".to_string(),
             "--continue-on-collection-errors".to_string(),
         ];
         if req.fail_fast {
@@ -91,11 +100,23 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
         let streamed =
             std::fs::read_to_string(plugin_dir.join("results.jsonl")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&plugin_dir);
-        let parsed = if out.timed_out && !streamed.is_empty() {
-            parse_stream(&streamed)
+        let (cases, rootdirs) = if out.timed_out && !streamed.is_empty() {
+            // The header can be lost when titer stops pytest.
+            (parse_stream(&streamed), stream_rootdirs(&streamed))
         } else {
-            parse_junit(&xml)
+            let headers = ROOTDIR.captures_iter(&out.stdout);
+            (
+                parse_junit(&xml),
+                headers.map(|c| PathBuf::from(&c[1])).collect(),
+            )
         };
+        let parsed = read_cases(
+            cases,
+            &selected_files(&selectors),
+            &cwd,
+            &worktree,
+            rootdirs,
+        );
         file_errors.extend(parsed.file_errors.iter().cloned());
 
         // pytest aborts the whole run when a selected node id is missing or its file fails to
@@ -107,8 +128,7 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
             attempt -= 1;
             continue;
         }
-        let bad = unresolved_selectors(&UNRESOLVED, &text, &selectors);
-        let not_found = !unresolved_selectors(&UNRESOLVED_PATH, &text, &selectors).is_empty();
+        let bad = unresolved_selectors(&text, &selectors, &cwd);
         if out.exit_code == Some(4) && !bad.is_empty() && attempt <= selectors.len() {
             selectors.retain(|s| !bad.contains(s));
             if !selectors.is_empty() {
@@ -119,7 +139,7 @@ fn run_with(runner: &Runner, req: &RunRequest, mut stream: bool) -> anyhow::Resu
         let runner_error = (parsed.outcomes.is_empty()
             && file_errors.is_empty()
             && !out.timed_out
-            && !not_found
+            && bad.is_empty()
             && !matches!(out.exit_code, Some(0 | 5)))
         .then(|| output_tail(&out));
         // A conftest that fails to load stops pytest before it writes the junit file, and
@@ -171,35 +191,39 @@ fn unique() -> u64 {
 
 static UNRESOLVED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?m)^ERROR: (not found:|found no collectors for|file or directory not found:) (\S+)$",
-    )
-    .unwrap()
-});
-
-/// [`UNRESOLVED`] with a path that can hold spaces.
-static UNRESOLVED_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
         r"(?m)^ERROR: (not found:|found no collectors for|file or directory not found:) (.+)$",
     )
     .unwrap()
 });
 
-/// Selectors that pytest reported as not found or uncollectable, in lines that match
-/// `pattern`.
-fn unresolved_selectors(pattern: &Regex, text: &str, selectors: &[String]) -> Vec<String> {
+/// Selectors that pytest reported as not found or uncollectable. pytest gives them as they
+/// were passed or with an absolute path.
+fn unresolved_selectors(text: &str, selectors: &[String], cwd: &Path) -> Vec<String> {
+    let split = |s: &str| {
+        let (path, test) = s.split_once("::").unwrap_or((s, ""));
+        (path.to_string(), test.to_string())
+    };
+    let files = selected_files(selectors);
     let mut bad = Vec::new();
-    for caps in pattern.captures_iter(text) {
+    for caps in UNRESOLVED.captures_iter(text) {
         // A missing file names only its first selector, but every selector in it is bad.
         let whole_file = caps[1].starts_with("file or directory");
-        let reported = &caps[2];
+        let (path, test) = split(caps[2].trim_end());
+        let inside = path.strip_prefix(&format!("{}/", cwd.display()));
+        let inside = inside.unwrap_or(&path);
+        // The command can run pytest under another path, such as a container's.
+        let mut ends = files.iter().filter(|f| same_file(&path, f));
+        let file = match (
+            files.iter().find(|f| *f == inside),
+            ends.next(),
+            ends.next(),
+        ) {
+            (Some(file), _, _) | (None, Some(file), None) => file,
+            _ => continue,
+        };
         for selector in selectors {
-            let matches = if whole_file {
-                let path = |s: &str| s.split_once("::").map_or(s, |(p, _)| p).to_string();
-                same_file(&path(reported), &path(selector))
-            } else {
-                same_selector(reported, selector)
-            };
-            if matches && !bad.contains(selector) {
+            let (selected, name) = split(selector);
+            if selected == *file && (whole_file || name == test) && !bad.contains(selector) {
                 bad.push(selector.clone());
             }
         }
@@ -207,10 +231,127 @@ fn unresolved_selectors(pattern: &Regex, text: &str, selectors: &[String]) -> Ve
     bad
 }
 
-fn same_selector(reported: &str, selector: &str) -> bool {
-    let (rep_path, rep_rest) = reported.split_once("::").unwrap_or((reported, ""));
-    let (sel_path, sel_rest) = selector.split_once("::").unwrap_or((selector, ""));
-    rep_rest == sel_rest && same_file(rep_path, sel_path)
+/// The files of `selectors`, without repeats.
+fn selected_files(selectors: &[String]) -> Vec<String> {
+    let mut files: Vec<String> = selectors
+        .iter()
+        .map(|s| {
+            s.split_once("::")
+                .map_or(s.as_str(), |(file, _)| file)
+                .to_string()
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+static ROOTDIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^rootdir: (.+?)(?:, (?:configfile|inifile|testpaths): .*)?\r?$").unwrap()
+});
+
+/// The rootdir of the run that reported `cases`. Pytest can run more than once in one command,
+/// or inside a test, and only the right rootdir is sure to have every file of the report.
+fn rootdir_of(cases: &[Case], mut rootdirs: Vec<PathBuf>) -> Option<PathBuf> {
+    rootdirs.sort();
+    rootdirs.dedup();
+    if rootdirs.len() > 1 {
+        rootdirs.retain(|root| cases.iter().all(|c| root.join(&c.file).exists()));
+    }
+    (rootdirs.len() == 1).then(|| rootdirs.remove(0))
+}
+
+/// The selected files of a run, and the paths that pytest gives them in its report.
+struct Files {
+    /// Each file relative to the runner's cwd, and its path relative to pytest's rootdir.
+    files: Vec<(String, String)>,
+    /// False when pytest did not say what its rootdir is, or ran under another path, such as a
+    /// container's.
+    rooted: bool,
+}
+
+impl Files {
+    fn new(
+        selected: &[String],
+        cwd: &Path,
+        worktree: &Path,
+        rootdir: Option<&Path>,
+        cases: &[Case],
+    ) -> Self {
+        let root = rootdir.unwrap_or(cwd);
+        let files = selected
+            .iter()
+            .map(|file| (file.clone(), relative(&cwd.join(file), root)));
+        let mut files = Files {
+            files: files.collect(),
+            rooted: true,
+        };
+        // The command can add files of its own, so a report that has none of the selected ones
+        // can still be about this worktree.
+        let ours = |case: &Case| {
+            let file = root.join(&case.file).canonicalize();
+            file.is_ok_and(|f| f.is_file() && f.starts_with(worktree))
+        };
+        files.rooted =
+            rootdir.is_some() && cases.iter().any(|c| files.defining(c).is_some() || ours(c));
+        files
+    }
+
+    /// The file that defines the test of `case`.
+    fn defining(&self, case: &Case) -> Option<&str> {
+        let mut fits = self.files.iter().filter(|(file, path)| {
+            if self.rooted {
+                *path == case.file
+            } else {
+                !case.file.is_empty() && same_file(&case.file, file)
+            }
+        });
+        match (fits.next(), fits.next()) {
+            (Some((file, _)), None) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The selected file and the classes that hold the test of `case`, or `None` when that is
+    /// not certain.
+    fn place(&self, case: &Case) -> Option<(&str, Vec<String>)> {
+        let file = self.defining(case)?;
+        // The classname has the module that pytest collected the test from. It is another one
+        // when that module imports the test or inherits it.
+        let own = case
+            .classname
+            .strip_prefix(&module(&case.file))
+            .filter(|rest| rest.is_empty() || rest.starts_with('.'));
+        // It has no module for a file that did not load, or for one outside rootdir.
+        let no_module = case.classname.is_empty() || case.classname.starts_with('.');
+        let rest = own.or(no_module.then_some(case.classname.as_str()))?;
+        Some((file, classes(rest)))
+    }
+}
+
+fn classes(dotted: &str) -> Vec<String> {
+    let parts = dotted.split('.').filter(|part| !part.is_empty());
+    parts.map(str::to_string).collect()
+}
+
+/// `path` relative to `root`, with `..` where it is outside, as pytest gives it.
+fn relative(path: &Path, root: &Path) -> String {
+    let shared = path
+        .components()
+        .zip(root.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let up = root.components().skip(shared).map(|_| "..".into());
+    let down = path.components().skip(shared);
+    let parts: Vec<_> = up
+        .chain(down.map(|c| c.as_os_str().to_string_lossy()))
+        .collect();
+    parts.join("/")
+}
+
+/// A file's name in the `classname` of its tests.
+fn module(path: &str) -> String {
+    path.strip_suffix(".py").unwrap_or(path).replace('/', ".")
 }
 
 #[derive(Debug, Default)]
@@ -232,7 +373,7 @@ struct Case {
 
 /// The lines that [`STREAM`] wrote. A line that was cut off while it was written is left out,
 /// and so is a test that has not failed but has parameters that did not finish.
-fn parse_stream(lines: &str) -> Parsed {
+fn parse_stream(lines: &str) -> Vec<Case> {
     let mut unfinished: HashSet<(String, String)> = HashSet::new();
     let mut finished: Vec<Case> = Vec::new();
     for case in lines
@@ -251,23 +392,35 @@ fn parse_stream(lines: &str) -> Parsed {
         .iter()
         .map(|(class, name)| (class.as_str(), without_params(name)))
         .collect();
-    let mut parsed = Parsed::default();
-    for case in finished {
-        let test = (case.classname.as_str(), without_params(&case.name));
-        let failed = matches!(&case.result, Some((tag, _, _)) if tag != "skipped");
-        if failed || !cut_off.contains(&test) {
-            finish(case, &mut parsed);
-        }
+    let cut_off =
+        |case: &Case| cut_off.contains(&(case.classname.as_str(), without_params(&case.name)));
+    finished
+        .into_iter()
+        .filter(|case| {
+            let failed = matches!(&case.result, Some((tag, _, _)) if tag != "skipped");
+            failed || !cut_off(case)
+        })
+        .collect()
+}
+
+/// The rootdirs that [`STREAM`] wrote, one for each time that the command ran pytest.
+fn stream_rootdirs(lines: &str) -> Vec<PathBuf> {
+    #[derive(Deserialize)]
+    struct Root {
+        rootdir: PathBuf,
     }
-    parsed
+    let roots = lines
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Root>(l).ok());
+    roots.map(|r| r.rootdir).collect()
 }
 
 fn without_params(name: &str) -> &str {
     name.split_once('[').map_or(name, |(test, _)| test)
 }
 
-fn parse_junit(xml: &str) -> Parsed {
-    let mut parsed = Parsed::default();
+fn parse_junit(xml: &str) -> Vec<Case> {
+    let mut cases = Vec::new();
     let mut current: Option<Case> = None;
     // The result element whose text we are reading: (tag, message).
     let mut open: Option<(String, String)> = None;
@@ -276,7 +429,7 @@ fn parse_junit(xml: &str) -> Parsed {
         match event {
             xml::Event::Start { name, attrs, empty } if name == "testcase" => {
                 if let Some(case) = current.take() {
-                    finish(case, &mut parsed);
+                    cases.push(case);
                 }
                 let get = |k| xml::attr(&attrs, k).unwrap_or_default().to_string();
                 let case = Case {
@@ -286,7 +439,7 @@ fn parse_junit(xml: &str) -> Parsed {
                     result: None,
                 };
                 if empty {
-                    finish(case, &mut parsed);
+                    cases.push(case);
                 } else {
                     current = Some(case);
                 }
@@ -313,24 +466,53 @@ fn parse_junit(xml: &str) -> Parsed {
             }
             xml::Event::End(name) if name == "testcase" => {
                 if let Some(case) = current.take() {
-                    finish(case, &mut parsed);
+                    cases.push(case);
                 }
             }
             _ => {}
         }
     }
     if let Some(case) = current.take() {
-        finish(case, &mut parsed);
+        cases.push(case);
+    }
+    cases
+}
+
+/// The results in `cases`, for a run of the `selected` files, or of the whole suite when
+/// there are none. `rootdirs` are the dirs that pytest's paths can be relative to.
+fn read_cases(
+    cases: Vec<Case>,
+    selected: &[String],
+    cwd: &Path,
+    worktree: &Path,
+    rootdirs: Vec<PathBuf>,
+) -> Parsed {
+    let rootdir = rootdir_of(&cases, rootdirs);
+    let files = Files::new(selected, cwd, worktree, rootdir.as_deref(), &cases);
+    let mut parsed = Parsed::default();
+    for case in cases {
+        let (file, suite) = match files.place(&case) {
+            Some((file, suite)) => (format!("./{file}"), suite),
+            None => {
+                let reported = match case.file.as_str() {
+                    "" => format!("{}.py", case.name.replace('.', "/")),
+                    file => file.to_string(),
+                };
+                let suite = suite_from(&case.classname, &reported);
+                if selected.is_empty() {
+                    (reported, suite)
+                } else {
+                    // Matches no selected file.
+                    (format!("./?/{reported}"), suite)
+                }
+            }
+        };
+        finish(case, file, suite, &mut parsed);
     }
     parsed
 }
 
-fn finish(case: Case, parsed: &mut Parsed) {
-    let file = if case.file.is_empty() {
-        format!("{}.py", case.name.replace('.', "/"))
-    } else {
-        case.file.clone()
-    };
+fn finish(case: Case, file: String, suite: Vec<String>, parsed: &mut Parsed) {
     if case.classname == "pytest"
         && case.name == "internal"
         && let Some((tag, message, text)) = &case.result
@@ -362,7 +544,7 @@ fn finish(case: Case, parsed: &mut Parsed) {
     let name = without_params(&case.name).to_string();
     parsed.outcomes.push(TestOutcome {
         id: None,
-        suite: suite_from(&case.classname, &file),
+        suite,
         file,
         name,
         line: None,
@@ -472,6 +654,58 @@ mod tests {
     }
 
     #[test]
+    fn paths_are_relative_to_rootdir() {
+        let rel = |path: &str, root: &str| relative(Path::new(path), Path::new(root));
+        assert_eq!(rel("/w/tests/a.py", "/w"), "tests/a.py");
+        assert_eq!(rel("/w/tests/a.py", "/w/api/b"), "../../tests/a.py");
+    }
+
+    #[test]
+    fn the_header_gives_rootdir() {
+        for line in [
+            "rootdir: /my w",
+            "rootdir: /my w, configfile: pytest.ini, testpaths: tests",
+            "rootdir: /my w, inifile: ",
+        ] {
+            let text = format!("platform linux\n{line}\nplugins: cov\nrootdir: /other\n");
+            assert_eq!(&ROOTDIR.captures(&text).unwrap()[1], "/my w");
+        }
+    }
+
+    fn placed(rootdir: Option<&str>, files: &[&str], classname: &str, file: &str) -> String {
+        let case = Case {
+            classname: classname.to_string(),
+            name: "test_a".to_string(),
+            file: file.to_string(),
+            result: None,
+        };
+        let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        let worktree = Path::new("/w");
+        let rootdirs = rootdir.map(PathBuf::from).into_iter().collect();
+        let parsed = read_cases(vec![case], &files, worktree, worktree, rootdirs);
+        node_id(&parsed.outcomes[0].file, &parsed.outcomes[0].suite, "")
+    }
+
+    #[test]
+    fn a_rootdir_from_another_machine_matches_files_by_their_ending() {
+        let place =
+            |files: &[&str], class: &str, file: &str| placed(Some("/app"), files, class, file);
+        assert_eq!(
+            place(&["tests/a.py"], "api.tests.a.A", "api/tests/a.py"),
+            "./tests/a.py::A::"
+        );
+        assert_eq!(
+            place(&["tests/a.py", "x/tests/a.py"], "tests.a", "tests/a.py"),
+            "./?/tests/a.py::"
+        );
+        // Another file imports the test.
+        assert_eq!(
+            place(&["tests/a.py"], "tests.b", "tests/a.py"),
+            "./?/tests/a.py::"
+        );
+    }
+
+    #[test]
     fn unresolved_selectors_match_absolute_reports() {
         let text = "ERROR: not found: /w/api/tests/test_a.py::nope\n(no match)\nERROR: found no collectors for /w/api/tests/test_b.py::test_b\n";
         let selectors = vec![
@@ -480,7 +714,11 @@ mod tests {
             "tests/test_c.py::test_c".to_string(),
         ];
         assert_eq!(
-            unresolved_selectors(&UNRESOLVED, text, &selectors),
+            unresolved_selectors(text, &selectors, Path::new("/w/api")),
+            selectors[..2].to_vec()
+        );
+        assert_eq!(
+            unresolved_selectors(text, &selectors, Path::new("/elsewhere")),
             selectors[..2].to_vec()
         );
     }

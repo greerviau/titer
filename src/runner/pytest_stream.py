@@ -1,8 +1,9 @@
 """Appends each result to results.jsonl beside this file once pytest is done with the test.
 
-Each line has the fields that pytest's junit file has for a test. pytest writes that file
-only when the whole run ends, so a run that titer stops has none. Every test that pytest
-collected has a "pending" line first, since base can collect other parameters than head.
+The first line has the rootdir that the files are relative to. Every other line has the
+fields that pytest's junit file has for a test. pytest writes that file only when the whole
+run ends, so a run that titer stops has none. Every test that pytest collected has a
+"pending" line first, since base can collect other parameters than head.
 """
 
 import json
@@ -28,6 +29,9 @@ def pytest_configure(config):
     sys.path[:] = [p for p in sys.path if os.path.abspath(p) != _DIR]
     # An xdist worker sends its reports to the main process, which writes them.
     if not hasattr(config, "workerinput"):
+        # pytest before 6.1 has no rootpath.
+        rootdir = getattr(config, "rootpath", None) or config.rootdir
+        _write({"rootdir": str(rootdir)})
         config.pluginmanager.register(Stream(), "titer-stream")
 
 
@@ -42,8 +46,12 @@ def _append(nodeid, file, result):
         "file": file,
         "result": result,
     }
+    _write(case)
+
+
+def _write(line):
     with open(os.path.join(_DIR, "results.jsonl"), "a", encoding="utf-8") as out:
-        out.write(json.dumps(case) + "\n")
+        out.write(json.dumps(line) + "\n")
 
 
 def _result(report):

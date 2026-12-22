@@ -258,10 +258,10 @@ fn a_test_that_pytest_does_not_find_in_a_dir_with_a_space_is_no_runner_error() {
 
     let (code, report) = check(&repo, &["--only", "prove"]);
 
-    assert_eq!(code, Some(1), "{report:#}");
-    for test in report["tests"].as_array().unwrap() {
-        assert_eq!(test["verdict"], "no_result", "{report:#}");
-    }
+    assert_eq!(code, Some(0), "{report:#}");
+    let tests = report["tests"].as_array().unwrap();
+    let never = tests.iter().find(|t| t["name"] == "test_never").unwrap();
+    assert_eq!(never["verdict"], "no_result", "{report:#}");
 }
 
 #[test]
@@ -285,9 +285,16 @@ fn a_result_of_another_file_does_not_prove_a_test_pytest_does_not_find() {
 
     let (_, report) = check(&repo, &["--only", "prove"]);
 
-    for test in report["tests"].as_array().unwrap() {
-        assert_eq!(test["verdict"], "no_result", "{report:#}");
-    }
+    let verdict = |file: &str| {
+        let tests = report["tests"].as_array().unwrap();
+        tests.iter().find(|t| t["file"] == file).unwrap()["verdict"].clone()
+    };
+    assert_eq!(verdict("my tests/test_a.py"), "no_result", "{report:#}");
+    assert_eq!(
+        verdict("nested/my tests/test_a.py"),
+        "passes_on_base",
+        "{report:#}"
+    );
 }
 
 #[test]
