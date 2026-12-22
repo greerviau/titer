@@ -210,7 +210,8 @@ pub enum Verdict {
     Assertion,
     /// Raises another exception from the code under test on base. Proof.
     Exception,
-    /// Fails on base because a name exists only in head, or does not compile against base. Not proof.
+    /// Fails on base because a name exists only in head, or does not compile against base, or
+    /// its Rust source file exists only in head. Not proof.
     MissingSymbol,
     /// Green on base. Informational.
     PassesOnBase,

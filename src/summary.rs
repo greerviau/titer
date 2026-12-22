@@ -394,7 +394,7 @@ fn tally(report: &Report) -> Vec<String> {
         let mut parts = vec![format!("{proof} of {} fail on base", report.tests.len())];
         for (v, label) in [
             (Verdict::PassesOnBase, "pass on base"),
-            (Verdict::MissingSymbol, "only miss a new name on base"),
+            (Verdict::MissingSymbol, "need code only head has"),
             (Verdict::Skipped, "skipped"),
             (Verdict::NoResult, "did not run"),
         ] {
@@ -464,7 +464,7 @@ fn verdict_name(v: Verdict) -> &'static str {
     match v {
         Verdict::Assertion => "fails (assertion)",
         Verdict::Exception => "fails (exception)",
-        Verdict::MissingSymbol => "missing a new name",
+        Verdict::MissingSymbol => "needs code only head has",
         Verdict::PassesOnBase => "passes",
         Verdict::Skipped => "skipped",
         Verdict::NoResult => "did not run",

@@ -1,7 +1,7 @@
 //! The prove tier: run the changed tests on head, then on base code with head's test paths
 //! overlaid, and classify each changed test.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -164,7 +164,20 @@ pub fn prove(
                 .into_iter()
                 .map(|message| message.map(|m| (Verdict::MissingSymbol, m)))
                 .collect();
-        let green = head.green();
+        let mut absent: BTreeMap<&str, Option<String>> = BTreeMap::new();
+        for case in &head.cases {
+            if !absent.contains_key(case.file.as_str()) {
+                let message = absent_on_base(session, detection, &base_files, &case.file)?;
+                absent.insert(&case.file, message);
+            }
+        }
+        for (i, case) in head.cases.iter().enumerate() {
+            if let Some(message) = &absent[case.file.as_str()] {
+                settled[i] = Some((Verdict::MissingSymbol, message.clone()));
+            }
+        }
+        let mut green = head.green();
+        green.retain(|c| absent[c.file.as_str()].is_none());
         let base_run = if green.is_empty() {
             None
         } else {
@@ -758,6 +771,23 @@ fn write_base_copy(
     let spliced =
         lang::rust::splice_tests(&original, head_text).unwrap_or_else(|| original.to_string());
     base.write(file, spliced.as_bytes())
+}
+
+/// Why a changed test in `file` cannot run on base: the file is a Rust source file that
+/// base lacks, so there is no file to splice the test into.
+fn absent_on_base(
+    session: &Session,
+    detection: &Detection,
+    base_files: &HashSet<String>,
+    file: &str,
+) -> anyhow::Result<Option<String>> {
+    if !detection.rust_sources.iter().any(|f| f == file)
+        || base_files.contains(file)
+        || lang::rust::is_test_only(&read_head(session, file)?)
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!("{file} does not exist on base")))
 }
 
 /// Splices head's test items into base's copy of each changed Rust source file. Base's
