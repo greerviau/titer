@@ -295,8 +295,8 @@ test.runIf(elsewhere)("runs here (test)", () => {
 });
 "#;
 
-#[test]
-fn a_vitest_condition_decides_whether_a_changed_test_is_skipped() {
+/// A vitest repo on a branch that changes `src/f.ts` and adds `test` as `src/f.test.ts`.
+fn vitest_change(test: &str) -> Fixture {
     let repo = Fixture::new();
     let vitest = fixture_node_modules().join(".bin/vitest");
     repo.write(
@@ -313,7 +313,13 @@ fn a_vitest_condition_decides_whether_a_changed_test_is_skipped() {
     repo.commit_all("base");
     repo.git(&["checkout", "-q", "-b", "fix"]);
     repo.write("src/f.ts", "export const f = (x: number) => x + 1;\n")
-        .write("src/f.test.ts", CONDITIONAL_TEST);
+        .write("src/f.test.ts", test);
+    repo
+}
+
+#[test]
+fn a_vitest_condition_decides_whether_a_changed_test_is_skipped() {
+    let repo = vitest_change(CONDITIONAL_TEST);
 
     let output = repo.titer(&["check", "--json", "--only", "prove"]);
 
@@ -331,6 +337,77 @@ fn a_vitest_condition_decides_whether_a_changed_test_is_skipped() {
             row("runs here", "green", "assertion"),
             row("needs another platform (test)", "skipped", "skipped"),
             row("runs here (test)", "green", "assertion"),
+        ]
+    );
+}
+
+const OPTIONS_TEST: &str = r#"import { expect, it, test } from "vitest";
+import { f } from "./f";
+
+const elsewhere = f(0) < 5;
+const options = { skip: elsewhere };
+
+it("adds one", () => {
+  expect(f(1)).toBe(2);
+});
+
+it("needs another platform", { skip: true }, () => {
+  throw new Error("should be skipped");
+});
+
+it("needs this platform", { skip: !elsewhere }, () => {
+  expect(f(1)).toBe(2);
+});
+
+test("needs another platform (test)", { skip: elsewhere }, () => {
+  throw new Error("should be skipped");
+});
+
+test("needs this platform (test)", { skip: false }, () => {
+  expect(f(1)).toBe(2);
+});
+
+it("shares options", options, () => {
+  throw new Error("should be skipped");
+});
+
+it("someday", { todo: true }, () => {
+  throw new Error("should be skipped");
+});
+
+const spread = [{ skip: true }, () => expect(f(1)).toBe(2)] as const;
+it("spreads options", ...spread);
+
+it("casts options", { skip: true } as const, () => {
+  throw new Error("should be skipped");
+});
+
+it("has only options", options);
+"#;
+
+#[test]
+fn a_vitest_skip_option_decides_whether_a_changed_test_is_skipped() {
+    let repo = vitest_change(OPTIONS_TEST);
+
+    let output = repo.titer(&["check", "--json", "--only", "prove"]);
+
+    let report = stdout_json(&output);
+    assert_schema_valid(&report);
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    let row = |name: &str, head: &str, verdict: &str| (name.into(), head.into(), verdict.into());
+    assert_eq!(
+        verdicts(&report),
+        vec![
+            row("adds one", "green", "assertion"),
+            row("needs another platform", "skipped", "skipped"),
+            row("needs this platform", "green", "assertion"),
+            row("needs another platform (test)", "skipped", "skipped"),
+            row("needs this platform (test)", "green", "assertion"),
+            row("shares options", "skipped", "skipped"),
+            row("someday", "skipped", "skipped"),
+            row("spreads options", "skipped", "skipped"),
+            row("casts options", "skipped", "skipped"),
+            row("has only options", "skipped", "skipped"),
         ]
     );
 }
