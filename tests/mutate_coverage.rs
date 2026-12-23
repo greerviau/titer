@@ -710,3 +710,129 @@ fn survivor_reruns_still_rotate_across_files() {
         "{runs:?}\n{report:#}"
     );
 }
+
+/// A vitest repo whose changed `src/app.ts` is `head` and whose test runs only `double`,
+/// plus `extra` files. Gives the check's report.
+fn vitest_scope_check(head: &str, extra: &[(&str, &str)]) -> Value {
+    let repo = Fixture::new();
+    repo.write(".gitignore", "node_modules\n")
+        .write(
+            "titer.toml",
+            "[[runner]]\nkind = \"vitest\"\ncommand = [\"npx\", \"--no-install\", \"vitest\", \"run\"]\n",
+        )
+        .write("package.json", "{\n  \"type\": \"module\"\n}\n")
+        .write("src/app.ts", "export function double(x: number) {\n  return x;\n}\n");
+    for (path, text) in extra {
+        repo.write(path, text);
+    }
+    std::os::unix::fs::symlink(
+        fixture_node_modules_with_coverage(),
+        repo.path().join("node_modules"),
+    )
+    .unwrap();
+    // Colored grep output must not hide a match.
+    repo.git(&["config", "color.grep", "always"]);
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("src/app.ts", head).write(
+        "src/app.test.ts",
+        "import { it, expect } from \"vitest\";\nimport { double } from \"./app\";\n\nit(\"doubles\", () => {\n  expect(double(2)).toBe(4);\n});\n",
+    );
+    check(&repo)
+}
+
+/// (outcome, whether it ran in its own process) of each mutant of `file` on `line`.
+fn of_line(report: &Value, file: &str, line: u64) -> Vec<(String, bool)> {
+    report["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["file"] == file && m["line"] == line)
+        .map(|m| {
+            (
+                m["outcome"].as_str().unwrap().to_string(),
+                !m["duration_ms"].is_null(),
+            )
+        })
+        .collect()
+}
+
+const TS_NEVER: &str = "export function double(x: number) {\n  return x * 2;\n}\n\nexport function never(x: number) {\n  return x - 7;\n}\n";
+
+#[test]
+fn a_constructor_definition_and_a_word_in_a_comment_leave_skipping_on() {
+    let head = format!(
+        "{TS_NEVER}\n// Nothing here calls eval.\nexport class Box {{\n  constructor(public x: number) {{}}\n}}\n"
+    );
+    let report = vitest_scope_check(&head, &[]);
+
+    let never = of_line(&report, "src/app.ts", 6);
+    assert!(!never.is_empty(), "{report:#}");
+    assert!(
+        never
+            .iter()
+            .all(|o| *o == ("not_executed".to_string(), false)),
+        "{report:#}"
+    );
+    assert_eq!(report["warnings"], serde_json::json!([]), "{report:#}");
+}
+
+#[test]
+fn a_blind_word_turns_skipping_off_and_the_report_names_it() {
+    let head = format!(
+        "import {{ sh }} from \"./run\";\n\n{TS_NEVER}\nexport const build = () => sh(\"tsc\");\n"
+    );
+    let report = vitest_scope_check(
+        &head,
+        &[(
+            "src/run.ts",
+            "import { execSync } from \"node:child_process\";\n\nexport const sh = (c: string) => execSync(c);\n",
+        )],
+    );
+
+    let never = of_line(&report, "src/app.ts", 8);
+    assert!(!never.is_empty(), "{report:#}");
+    assert!(never.iter().all(|o| o.1), "{report:#}");
+    assert_eq!(
+        report["warnings"],
+        serde_json::json!([
+            "coverage spares no JavaScript or TypeScript mutant: src/run.ts contains `execSync`, which can run code that coverage does not count"
+        ]),
+        "{report:#}"
+    );
+}
+
+#[test]
+fn re_compile_and_a_word_in_a_comment_leave_skipping_on() {
+    let repo = Fixture::new();
+    repo.write(
+        "titer.toml",
+        &format!(
+            "[[runner]]\nkind = \"pytest\"\ncommand = [\"{}\", \"-m\", \"pytest\"]\n",
+            fixture_python_with_coverage()
+        ),
+    )
+    .write("app.py", "def double(x):\n    return x\n");
+    repo.commit_all("base");
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write(
+        "app.py",
+        "import re\n\nWORD = re.compile(r\"\\w+\")  # not exec\n\n\ndef double(x):\n    return x * 2\n\n\ndef never(x):\n    return x - 7\n",
+    )
+    .write(
+        "test_app.py",
+        "from app import double\n\n\ndef test_double():\n    assert double(2) == 4\n",
+    );
+
+    let report = check(&repo);
+
+    let never = of_line(&report, "app.py", 11);
+    assert!(!never.is_empty(), "{report:#}");
+    assert!(
+        never
+            .iter()
+            .all(|o| *o == ("not_executed".to_string(), false)),
+        "{report:#}"
+    );
+    assert_eq!(report["warnings"], serde_json::json!([]), "{report:#}");
+}

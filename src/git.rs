@@ -196,6 +196,52 @@ impl Git {
         }
     }
 
+    /// The files of `tree` matching one of `globs` that have a line matching the extended
+    /// regex `pattern`.
+    pub fn grep_files(
+        &self,
+        tree: &str,
+        pattern: &str,
+        globs: &[&str],
+    ) -> anyhow::Result<Vec<String>> {
+        let mut cmd = self.command();
+        // -z prints names unquoted and NUL-terminated; --no-color overrides color.grep.
+        cmd.args([
+            "grep",
+            "-l",
+            "-z",
+            "--no-color",
+            "-E",
+            "-e",
+            pattern,
+            tree,
+            "--",
+        ])
+        .args(globs);
+        let shown = format!("{cmd:?}");
+        let out = process::output(cmd).context("cannot run git")?;
+        match out.status.code() {
+            Some(0) => {
+                let prefix = format!("{tree}:");
+                // A lossy name could read another file, so a name that is not UTF-8 is an error.
+                out.stdout
+                    .split(|b| *b == 0)
+                    .filter(|n| !n.is_empty())
+                    .map(|n| {
+                        let name = std::str::from_utf8(n)
+                            .with_context(|| format!("{shown} printed a path that is not UTF-8"))?;
+                        Ok(name.strip_prefix(&prefix).unwrap_or(name).to_string())
+                    })
+                    .collect()
+            }
+            Some(1) => Ok(Vec::new()),
+            _ => bail!(
+                "{shown} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
     /// Writes every file of `tree` under `dest`, without registering a git worktree.
     pub fn materialize(&self, tree: &str, dest: &Path, scratch_index: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(dest)?;

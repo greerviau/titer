@@ -3,6 +3,7 @@
 //! shows no changed test runs gets no process.
 
 pub mod agent;
+mod blind;
 pub mod operators;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -735,7 +736,8 @@ pub fn run(
     let (mut to_run, mut skipped): (Vec<usize>, Vec<usize>) = (0..pairs.len())
         .filter(|i| !canaries.not_run.contains(&pairs[*i].1.file))
         .partition(|i| !unloaded.contains(&pairs[*i].1.file));
-    let unreached = unreached(ctx, &pairs, &to_run, &executed);
+    let (unreached, blind_warnings) = unreached(ctx, &pairs, &to_run, &executed);
+    warnings.extend(blind_warnings);
     to_run.retain(|i| !unreached.contains(i));
     skipped.extend(unreached);
     // Order again: a file whose first lines were skipped still gets a mutant in each round.
@@ -816,15 +818,16 @@ fn coverage(
 }
 
 /// The generated mutants in `candidates` on lines that the coverage of the head-green
-/// changed tests shows never ran. A mutant on a line that the data does not measure runs as
-/// usual, and so does every mutant of a language whose head files show a coverage blind spot.
+/// changed tests shows never ran, and a warning for each language whose head files show a
+/// coverage blind spot, per [`blind::reason`]. A mutant on a line that the data does not
+/// measure runs as usual, and so does every mutant of a language with a blind spot.
 fn unreached(
     ctx: &Context,
     pairs: &[(Mutant, Job)],
     candidates: &[usize],
     executed: &BTreeMap<usize, Executed>,
-) -> Vec<usize> {
-    let mut blind: BTreeMap<String, bool> = BTreeMap::new();
+) -> (Vec<usize>, Vec<String>) {
+    let mut blind: BTreeMap<bool, Option<String>> = BTreeMap::new();
     let mut unreached = Vec::new();
     for &i in candidates {
         let (m, job) = &pairs[i];
@@ -834,23 +837,32 @@ fn unreached(
         if !eligible(m) {
             continue;
         }
-        let Some((pattern, globs)) = Lang::of(&m.file).and_then(coverage::blind_spots) else {
+        let Some(lang) = Lang::of(&m.file).filter(|l| coverage::blind_spots(*l).is_some()) else {
             continue;
         };
         let offset = operators::edit(&job.original, &job.mutated).0.start;
         if !e.never_ran(&m.file, &job.original, offset, m.line, m.end_line) {
             continue;
         }
-        let blind = *blind.entry(pattern.clone()).or_insert_with(|| {
-            let git = &ctx.session.git;
-            git.grep_any(&ctx.session.head_tree, &pattern, globs)
-                .unwrap_or(true)
-        });
-        if !blind {
+        let reason = blind
+            .entry(lang.is_python())
+            .or_insert_with(|| blind::reason(ctx, lang));
+        if reason.is_none() {
             unreached.push(i);
         }
     }
-    unreached
+    let warnings = blind
+        .into_iter()
+        .filter_map(|(python, reason)| {
+            let language = if python {
+                "Python"
+            } else {
+                "JavaScript or TypeScript"
+            };
+            reason.map(|r| format!("coverage spares no {language} mutant: {r}"))
+        })
+        .collect();
+    (unreached, warnings)
 }
 
 /// The files whose coverage can spare a generated mutant its run, by runner.
