@@ -205,16 +205,32 @@ impl Git {
         globs: &[&str],
     ) -> anyhow::Result<Vec<String>> {
         let mut cmd = self.command();
-        cmd.args(["grep", "-l", "-E", "-e", pattern, tree, "--"])
-            .args(globs);
+        // -z prints names unquoted and NUL-terminated; --no-color overrides color.grep.
+        cmd.args([
+            "grep",
+            "-l",
+            "-z",
+            "--no-color",
+            "-E",
+            "-e",
+            pattern,
+            tree,
+            "--",
+        ])
+        .args(globs);
         let shown = format!("{cmd:?}");
         let out = process::output(cmd).context("cannot run git")?;
         match out.status.code() {
             Some(0) => {
                 let prefix = format!("{tree}:");
-                Ok(String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(|l| l.strip_prefix(&prefix).unwrap_or(l).to_string())
+                Ok(out
+                    .stdout
+                    .split(|b| *b == 0)
+                    .filter(|n| !n.is_empty())
+                    .map(|n| {
+                        let name = String::from_utf8_lossy(n);
+                        name.strip_prefix(&prefix).unwrap_or(&name).to_string()
+                    })
                     .collect())
             }
             Some(1) => Ok(Vec::new()),

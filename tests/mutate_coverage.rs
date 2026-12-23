@@ -730,6 +730,8 @@ fn vitest_scope_check(head: &str, extra: &[(&str, &str)]) -> Value {
         repo.path().join("node_modules"),
     )
     .unwrap();
+    // Colored grep output must not hide a match.
+    repo.git(&["config", "color.grep", "always"]);
     repo.commit_all("base");
     repo.git(&["checkout", "-q", "-b", "fix"]);
     repo.write("src/app.ts", head).write(
