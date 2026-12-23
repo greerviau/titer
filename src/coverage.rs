@@ -242,6 +242,7 @@ const JS_BLIND_TOKENS: &[&str] = &[
 /// where its coverage does not count it: any of the language's blind tokens as a whole word,
 /// wherever it appears, or a dynamic `import(`. The match follows no bindings, so a name
 /// that is called, aliased, destructured, passed, reassigned, or only mentioned counts.
+/// Group 2 holds the token. `mutate::blind` drops matches that cannot run code.
 /// None when `lang` has no coverage.
 pub fn blind_spots(lang: Lang) -> Option<(String, &'static [&'static str])> {
     let word = |tokens: &[&str], ident: &str| {
