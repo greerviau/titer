@@ -5,7 +5,7 @@
 //! "skipped", and tests that `--bail` cut off come back as "pending", so only selected lines
 //! count. vitest also runs an `it.skip` that is selected by line, so test detection marks
 //! static skips on the [`TestCase`](super::TestCase), and [`conditions`] finds the tests that
-//! a condition skips.
+//! a condition or a `skip` option skips.
 
 mod conditions;
 

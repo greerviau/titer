@@ -1,5 +1,5 @@
 // Writes the mode of each test in FILE to MODES, and cancels the run before any test starts.
-// vitest settles `it.skipIf` and `it.runIf` when it collects a file.
+// vitest settles `it.skipIf`, `it.runIf`, and the `skip` and `todo` options when it collects a file.
 //
 // titer puts a line that defines FILE, MODES, and PROJECT in front of this file.
 import { realpathSync, writeFileSync } from "node:fs";
@@ -61,7 +61,7 @@ export default class {
         suite: suites(test),
         name: test.name,
         fullName: [...suites(test), test.name].join(this.separator),
-        skipped: test.options.mode === "skip",
+        skipped: test.options.mode === "skip" || test.options.mode === "todo",
       });
     }
     writeFileSync(MODES, JSON.stringify(report));

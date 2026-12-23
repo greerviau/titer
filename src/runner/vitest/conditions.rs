@@ -1,5 +1,6 @@
-//! Which selected tests `it.skipIf` and `it.runIf` skip. vitest runs a test that is selected by
-//! line whatever its condition says, so titer asks vitest before the run and leaves them out.
+//! Which selected tests `it.skipIf`, `it.runIf`, and the `skip` and `todo` options skip. vitest
+//! runs a test that is selected by line whatever its condition says, so titer asks vitest
+//! before the run and leaves them out.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};

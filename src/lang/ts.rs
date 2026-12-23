@@ -38,8 +38,8 @@ fn is_static_skip(c: &Callee) -> bool {
     c.root.starts_with('x') || c.modifiers.iter().any(|m| m == "skip" || m == "todo")
 }
 
-/// The lines vitest reports for the tests that a condition can skip: `it.skipIf(cond)` and
-/// `it.runIf(cond)`.
+/// The lines vitest reports for the tests that a condition or an option can skip:
+/// `it.skipIf(cond)`, `it.runIf(cond)`, and `it(name, { skip: cond }, fn)`.
 pub fn conditional_test_lines(lang: Lang, source: &str) -> HashSet<u32> {
     let Some(tree) = lang.parse(source) else {
         return HashSet::new();
@@ -54,10 +54,32 @@ pub fn conditional_test_lines(lang: Lang, source: &str) -> HashSet<u32> {
                 .modifiers
                 .iter()
                 .any(|m| m == "skipIf" || m == "runIf");
+            let conditional = conditional || may_have_options(call);
             (conditional && TEST_ROOTS.contains(&callee.root.as_str())).then(|| reported_line(func))
         })
         .collect()
 }
+
+/// Whether a test call can pass vitest options, such as `{ skip: cond }` or `{ todo: true }`.
+/// They come after the name, before the function or after it in older vitest, or alone. A
+/// variable, a cast, or a spread can hold them, so only a function literal rules them out.
+fn may_have_options(call: Node) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let args = children(args);
+    let args = args.iter().filter(|a| a.kind() != "comment");
+    args.enumerate().any(|(i, a)| {
+        a.kind() == "spread_element" || (i > 0 && !FUNCTION_LITERALS.contains(&a.kind()))
+    })
+}
+
+const FUNCTION_LITERALS: &[&str] = &[
+    "arrow_function",
+    "function_expression",
+    "function",
+    "generator_function",
+];
 
 /// The test or suite title: the string's contents, or the expression's source.
 pub(crate) fn title(node: Node, source: &str) -> String {
@@ -302,6 +324,28 @@ describe.skipIf(c)("suite", () => { it("five", () => {}); });
         lines.sort();
         // vitest reports the end of a curried callee.
         assert_eq!(lines, vec![2, 3, 4, 5, 7]);
+    }
+
+    #[test]
+    fn finds_the_lines_of_tests_with_options() {
+        let source = r#"it("plain", () => {});
+it("bare", { skip: cond }, () => {});
+test("named", opts, () => {});
+it.each([1])("rows %i", { todo: true }, () => {});
+it("legacy", () => {}, { skip: true });
+it("cast", { skip: true } as const, () => {});
+it(...args);
+it("alone", opts);
+it("commented", /* why */ () => {});
+it("generator", function* () {});
+describe("suite", { skip: true }, () => { it("inner", () => {}); });
+"#;
+        let mut lines: Vec<u32> = conditional_test_lines(Lang::TypeScript, source)
+            .into_iter()
+            .collect();
+        lines.sort();
+        // A suite's options reach its tests anyway.
+        assert_eq!(lines, vec![2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
