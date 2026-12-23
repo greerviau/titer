@@ -223,15 +223,16 @@ impl Git {
         match out.status.code() {
             Some(0) => {
                 let prefix = format!("{tree}:");
-                Ok(out
-                    .stdout
+                // A lossy name could read another file, so a name that is not UTF-8 is an error.
+                out.stdout
                     .split(|b| *b == 0)
                     .filter(|n| !n.is_empty())
                     .map(|n| {
-                        let name = String::from_utf8_lossy(n);
-                        name.strip_prefix(&prefix).unwrap_or(&name).to_string()
+                        let name = std::str::from_utf8(n)
+                            .with_context(|| format!("{shown} printed a path that is not UTF-8"))?;
+                        Ok(name.strip_prefix(&prefix).unwrap_or(name).to_string())
                     })
-                    .collect())
+                    .collect()
             }
             Some(1) => Ok(Vec::new()),
             _ => bail!(

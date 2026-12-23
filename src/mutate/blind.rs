@@ -51,6 +51,7 @@ fn words(pattern: &str) -> Regex {
 pub fn first_word(words: &Regex, lang: Option<Lang>, source: &str) -> Option<String> {
     let tree = lang
         .filter(|_| !source.contains(['\r', '\u{2028}', '\u{2029}']))
+        .filter(|l| !l.is_python() || utf8_python(source))
         .and_then(|l| l.parse(source))
         .filter(|t| !t.root_node().has_error());
     let mut at = 0;
@@ -96,10 +97,29 @@ fn harmless(node: Node, word: &str, source: &str) -> bool {
     }
 }
 
-/// Whether the file imports `re` and never binds the name to anything else: every other
-/// `re` is the object of an attribute. Code that rebinds it through `globals()` or
-/// `sys.modules` is not caught.
+/// Whether a Python file's source is the text Python runs: it has no coding cookie, or one
+/// that names UTF-8. Under another encoding, such as UTF-7, a comment can decode to code.
+fn utf8_python(source: &str) -> bool {
+    static COOKIE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)").expect("the cookie regex compiles")
+    });
+    source.lines().take(2).all(|line| {
+        COOKIE.captures(line).is_none_or(|c| {
+            let name = c[1].to_ascii_lowercase().replace('_', "-");
+            name == "utf-8" || name == "utf8"
+        })
+    })
+}
+
+/// Whether the file imports `re` and never binds the name, or one of its attributes, to
+/// anything else: every other `re` is the object of an attribute that is only read. A
+/// non-ASCII file can spell `re` in letters that Python folds to it, and a star import can
+/// rebind it, so neither counts. Code that rebinds it through `globals()` or `sys.modules`
+/// is not caught.
 fn re_is_the_module(node: Node, source: &str) -> bool {
+    if !source.is_ascii() {
+        return false;
+    }
     let mut root = node;
     while let Some(p) = root.parent() {
         root = p;
@@ -108,14 +128,18 @@ fn re_is_the_module(node: Node, source: &str) -> bool {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         stack.extend(crate::lang::children(n));
+        if n.kind() == "wildcard_import" {
+            return false;
+        }
         if n.kind() != "identifier" || text(n, source) != "re" {
             continue;
         }
         let Some(parent) = n.parent() else {
             return false;
         };
-        let attribute_object =
-            parent.kind() == "attribute" && parent.child_by_field_name("object") == Some(n);
+        let attribute_object = parent.kind() == "attribute"
+            && parent.child_by_field_name("object") == Some(n)
+            && !written(parent);
         let plain_import = parent.kind() == "dotted_name"
             && text(parent, source) == "re"
             && parent
@@ -127,6 +151,30 @@ fn re_is_the_module(node: Node, source: &str) -> bool {
         }
     }
     imported
+}
+
+/// Whether `node` is in a place Python writes to: the left side of an assignment, a `del`,
+/// a `for` target, or an `as` target.
+fn written(node: Node) -> bool {
+    let inside = |outer: Option<Node>| {
+        outer
+            .is_some_and(|o| o.start_byte() <= node.start_byte() && node.end_byte() <= o.end_byte())
+    };
+    let mut at = node;
+    while let Some(up) = at.parent() {
+        let target = match up.kind() {
+            "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                inside(up.child_by_field_name("left"))
+            }
+            "delete_statement" | "as_pattern_target" => true,
+            _ => false,
+        };
+        if target {
+            return true;
+        }
+        at = up;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -154,6 +202,10 @@ mod tests {
             ),
             (Lang::TypeScript, "/* new Function(src) */\n"),
             (Lang::Python, "import re\n\nWORD = re.compile(r\"\\w+\")\n"),
+            (
+                Lang::Python,
+                "# -*- coding: utf-8 -*-\nimport re\n\nFLAGS = re.I\nWORD = re.compile(r\"\\w+\", FLAGS)  # exec\n",
+            ),
             (Lang::Python, "x = 1  # exec(src)\n"),
         ] {
             assert_eq!(word(lang, source), None, "{source}");
@@ -226,6 +278,27 @@ mod tests {
                 "compile",
             ),
             (Lang::Python, "re.compile(src)\n", "compile"),
+            (
+                Lang::Python,
+                "import code\nimport re\n\nre.compile = code.compile_command\nre.compile(src)\n",
+                "compile",
+            ),
+            (
+                Lang::Python,
+                "import re\nfrom helper import *\n\nre.compile(src)\n",
+                "compile",
+            ),
+            (
+                Lang::Python,
+                "import re\n\n\u{ff52}\u{ff45} = 1\nre.compile(src)\n",
+                "compile",
+            ),
+            // UTF-7 decodes `+AAo-` to a newline, so the comment ends before exec.
+            (
+                Lang::Python,
+                "# coding: utf-7\n# x +AAo-exec(app)\n",
+                "exec",
+            ),
             // A file with a syntax error.
             (Lang::Python, "def f(:\n    pass  # exec\n", "exec"),
             // Whitespace that git grep and Node count but ASCII classes do not.
